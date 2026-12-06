@@ -135,6 +135,13 @@ KEYBOARD_ATTACH_SETTLE_SECONDS = 0.3
 # so this is a pause. 0.1 s was enough on an iPhone 15 Pro; an iPhone 11 needed
 # 0.4 s, and 0.3 s dropped the first touch every time (#2036).
 TOUCH_AUTH_SETTLE_SECONDS = 0.5
+# How long :func:`touch_session` keeps the HID connection and the media stream
+# up after the last report before tearing them down. backboardd delivers the
+# reports asynchronously, and a touch whose stream stops right after its
+# RELEASE can be dropped with nothing reported: on an iPhone 17e (iOS 27) a
+# one-shot ``tap`` landed for a while, then every one was dropped until the
+# stream was held 0.5 s past the release.
+TOUCH_RELEASE_SETTLE_SECONDS = 0.5
 
 # HID Keyboard usage codes (page 0x07) -- the bits that go into the
 # 240-bit bitmap of :func:`build_keyboard_report`. Only the keys we
@@ -629,6 +636,7 @@ async def touch_session(
         try:
             async with UniversalHIDServiceService(rsd) as hid:
                 yield hid
+                await asyncio.sleep(TOUCH_RELEASE_SETTLE_SECONDS)
         finally:
             drain_task.cancel()
             with contextlib.suppress(BaseException):
