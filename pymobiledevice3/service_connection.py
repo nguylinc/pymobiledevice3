@@ -26,7 +26,12 @@ DEFAULT_AFTER_IDLE_SEC = 3
 DEFAULT_INTERVAL_SEC = 3
 DEFAULT_MAX_FAILS = 3
 DEFAULT_TIMEOUT = 1
-DEFAULT_SSL_HANDSHAKE_TIMEOUT = 10
+# Short-lived lockdown services (e.g. SyncAgent for com.apple.mobilesync) are spawned by launchd,
+# which holds a relaunch back until ~10 seconds after the previous instance started, so a back-to-back
+# session can sit that long before its handshake even starts. The previous 10 seconds raced that wait
+# and failed intermittently; 30 seconds covers it with room for the handshake itself on a slow link
+# (Wi-Fi, tunnel), while a dead handshake still fails in bounded time.
+DEFAULT_SSL_HANDSHAKE_TIMEOUT = 30
 CLOSE_STREAM_WRITER_DEFAULT_TIMEOUT_SECONDS = 1.0
 OSUTIL = get_os_utils()
 SHELL_USAGE = """
@@ -403,8 +408,12 @@ class ServiceConnection:
         """Asynchronously close the connection."""
         await self.close()
 
-    async def close(self) -> None:
-        """Asynchronously close the connection."""
+    async def close(self, timeout: float = CLOSE_STREAM_WRITER_DEFAULT_TIMEOUT_SECONDS) -> None:
+        """Asynchronously close the connection.
+
+        :param timeout: How long the peer is given to complete a graceful close before the transport is
+            aborted; 0 drops the connection without waiting.
+        """
         self._closed = True
         upgrade = self._upgrade
         if upgrade is not None:
@@ -412,7 +421,7 @@ class ServiceConnection:
             # None transport (CPython 3.11+); cancelled first, it leaves the writer as it was.
             upgrade.cancel()
             await asyncio.wait([upgrade])
-        await close_stream_writer(self.writer)
+        await close_stream_writer(self.writer, timeout=timeout)
 
     async def recv_any(self, length: int = 4096) -> bytes:
         """

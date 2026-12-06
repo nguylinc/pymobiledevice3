@@ -15,6 +15,17 @@ from pathlib import Path
 from typing import Annotated, Any, Optional, cast
 
 import typer
+from apple_symbols import (
+    DeviceSupportSymbols,
+    KernelSymbols,
+    KernelSymbolSource,
+    UserlandSymbolSource,
+    find_device_support_symbols,
+)
+from apple_symbols.remote import RemoteQuery
+from pycrashreport import server as symbol_server_client
+from pycrashreport.crash_report import SERVER_ENVVAR
+from pycrashreport.symbols import KernelSymbolChain, SymbolServerError, UserlandSymbolChain
 from pykdebugparser.line_filter import MATCH_HELP, LineFilter, emphasize
 from pykdebugparser.pykdebugparser import PyKdebugParser
 from pykdebugparser.selection import GROUP_HELP, captured_events, parse_live_selection
@@ -37,12 +48,7 @@ from pymobiledevice3.cli.cli_common import (
 from pymobiledevice3.exceptions import DvtException, ExtractingStackshotError
 from pymobiledevice3.lockdown_service_provider import LockdownServiceProvider
 from pymobiledevice3.services.dvt.instruments.core_profile_session_tap import CoreProfileSessionTap
-from pymobiledevice3.services.dvt.instruments.device_support_symbols import (
-    DeviceSupportSymbols,
-    find_device_support_symbols,
-)
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
-from pymobiledevice3.services.dvt.instruments.kernel_symbols import KernelSymbols
 from pymobiledevice3.services.dvt.instruments.stackshot import (
     StackshotFrame,
     StackshotProcess,
@@ -142,14 +148,14 @@ def _apply_time_config(parser: Any, time_config: dict[str, object]) -> None:
 
 cli = InjectingTyper(
     name="core-profile-session",
-    help="Access tailspin features",
+    help="Trace kernel events (kdebug), call stacks and stackshots, like Instruments' System Trace.",
     no_args_is_help=True,
 )
 
 
 BSCFilter = Annotated[
     bool,
-    typer.Option(help="Whether to print BSC events or not."),
+    typer.Option(help="Add the BSD system call (BSC) subclass to the subclass filter."),
 ]
 ClassFilter = Annotated[
     list[int],
@@ -178,7 +184,7 @@ Count = Annotated[
     typer.Option(
         "--count",
         "-c",
-        help="Number of events to print. Omit to endless sniff.",
+        help="Number of events to print. Omit to run until interrupted (Ctrl+C).",
     ),
 ]
 ThreadID = Annotated[
@@ -317,7 +323,7 @@ async def live_profile_session(
         typer.Option(help="Whether to print event arguments or not."),
     ] = True,
 ) -> None:
-    """Print kevents received from the device in real time."""
+    """Print raw kernel trace events (kevents) in real time, until --count or Ctrl+C."""
     parser: Any = PyKdebugParser()
     class_filters = class_filters
     subclass_filters = subclass_filters
@@ -361,13 +367,13 @@ async def live_profile_session(
 @async_command
 async def save_profile_session(
     service_provider: ServiceProviderDep,
-    out: Path,
+    out: Annotated[Path, typer.Argument(help="Local file to write the raw kdebug trace to.")],
     *,
     bsc: BSCFilter = False,
     class_filters: ClassFilter,
     subclass_filters: SubclassFilter,
 ) -> None:
-    """Dump core profiling information."""
+    """Record raw kdebug trace data to a file, until interrupted (Ctrl+C)."""
     if bsc:
         subclass_filters.append(BSC_SUBCLASS)
     filters = parse_filters(subclass_filters, class_filters)
@@ -444,12 +450,56 @@ def format_stackshot(processes: list[StackshotProcess], colored: bool = False) -
     return "\n".join(lines)
 
 
+def _load_server_stackshot_symbols(
+    service_provider: LockdownServiceProvider, symbol_server: Optional[str], stackshot: Mapping[str, Any]
+) -> tuple[Optional[UserlandSymbolSource], Optional[KernelSymbolSource]]:
+    """Get what a symbol server names the user and the kernel frames of a stackshot with."""
+    product_type = service_provider.product_type
+    build_version = service_provider.product_build_version
+    if symbol_server is None or product_type is None or build_version is None:
+        return None, None
+    try:
+        # A stackshot does not tell which kernelcache the device runs: the server takes the one of the build
+        # which holds the kernel images of its frames
+        query = RemoteQuery(symbol_server_client.connect(symbol_server), product_type, build_version)
+        # Resolved once with symbols which only note what they are asked, so the server is asked for all of
+        # it in one request. Otherwise it is asked for every image of the build, and for every function of
+        # each image a frame is in.
+        resolve_stackshot(stackshot, query.userland, query.kernel)
+        return symbol_server_client.fetch(query)
+    except SymbolServerError as e:
+        logger.error(str(e))
+        raise typer.Exit(1) from e
+
+
 def _load_stackshot_symbols(
-    service_provider: LockdownServiceProvider, symbols: Optional[Path]
+    service_provider: LockdownServiceProvider,
+    symbols: Optional[Path],
+    server_symbols: Optional[UserlandSymbolSource] = None,
+) -> Optional[UserlandSymbolSource]:
+    """Get what names user frames: the symbol server first, then the symbols of this host."""
+    host_symbols = _load_host_stackshot_symbols(service_provider, symbols, quiet=server_symbols is not None)
+    if server_symbols is None or host_symbols is None:
+        return server_symbols or host_symbols
+    return UserlandSymbolChain([server_symbols, host_symbols])
+
+
+def _load_host_stackshot_symbols(
+    service_provider: LockdownServiceProvider, symbols: Optional[Path], quiet: bool = False
 ) -> Optional[DeviceSupportSymbols]:
     if symbols is None:
-        symbols = find_device_support_symbols(service_provider)
+        symbols = (
+            find_device_support_symbols(
+                service_provider.product_type,
+                service_provider.product_build_version or "",
+                service_provider.product_version,
+            )
+            if service_provider.product_type is not None
+            else None
+        )
         if symbols is None:
+            if quiet:
+                return None
             logger.warning(
                 f"No Xcode device support was found for {service_provider.product_type} "
                 f"{service_provider.product_version} ({service_provider.product_build_version}), so call stacks are "
@@ -457,7 +507,7 @@ def _load_stackshot_symbols(
             )
             return None
     loaded_symbols = DeviceSupportSymbols.load(symbols)
-    if not loaded_symbols.has_shared_cache_images:
+    if not loaded_symbols.has_shared_cache_images and not quiet:
         logger.warning(
             f"{symbols} holds no images of the dyld shared cache, so call stacks are mostly not symbolicated. "
             f"Run `pymobiledevice3 developer fetch-symbols download --force` to get them."
@@ -466,6 +516,19 @@ def _load_stackshot_symbols(
 
 
 def _load_stackshot_kernel_symbols(
+    kernelcache: Optional[Path],
+    signatures: Optional[Path],
+    stackshot: Mapping[str, Any],
+    server_symbols: Optional[KernelSymbolSource] = None,
+) -> Optional[KernelSymbolSource]:
+    """Get what names kernel frames: the symbol server first, then the kernelcache of this host."""
+    host_symbols = _load_host_stackshot_kernel_symbols(kernelcache, signatures, stackshot)
+    if server_symbols is None or host_symbols is None:
+        return server_symbols or host_symbols
+    return KernelSymbolChain([server_symbols, host_symbols])
+
+
+def _load_host_stackshot_kernel_symbols(
     kernelcache: Optional[Path], signatures: Optional[Path], stackshot: Mapping[str, Any]
 ) -> Optional[KernelSymbols]:
     if kernelcache is None:
@@ -533,13 +596,23 @@ async def stackshot(
             "Requires `ipsw`.",
         ),
     ] = None,
+    symbol_server: Annotated[
+        Optional[str],
+        typer.Option(
+            envvar=SERVER_ENVVAR,
+            help="URL of a symbolicator server (https://github.com/netanelc305/symbolicator-server), e.g. "
+            "http://localhost:3993, to symbolicate user and kernel frames with the symbols it holds. Frames it "
+            "does not name are left to the symbols of this host and to --kernelcache.",
+        ),
+    ] = None,
 ) -> None:
     """
     Print the call stacks of all threads of all processes.
 
     The call stacks are symbolicated using the Xcode device support of the device, which
     `developer fetch-symbols download` creates. Kernel frames are symbolicated when given
-    --kernelcache and --kernel-signatures.
+    --kernelcache and --kernel-signatures. A symbolicator server given by --symbol-server
+    symbolicates both, with neither on this host.
     """
     if kernel_signatures is not None and kernelcache is None:
         raise typer.BadParameter("--kernel-signatures requires --kernelcache")
@@ -580,10 +653,11 @@ async def stackshot(
         print_json(data)
         return
 
+    server_symbols, server_kernel_symbols = _load_server_stackshot_symbols(service_provider, symbol_server, data)
     processes = resolve_stackshot(
         data,
-        _load_stackshot_symbols(service_provider, symbols),
-        _load_stackshot_kernel_symbols(kernelcache, kernel_signatures, data),
+        _load_stackshot_symbols(service_provider, symbols, server_symbols),
+        _load_stackshot_kernel_symbols(kernelcache, kernel_signatures, data, server_kernel_symbols),
     )
     if process is not None:
         processes = [p for p in processes if process in (str(p.pid), p.name)]
@@ -774,7 +848,7 @@ async def parse_live_profile_session(
     )
     async with DvtProvider(service_provider) as dvt:
         if not json_output:
-            print("Receiving time information")
+            logger.info("Receiving time information")
         time_config = cast(dict[str, object], await CoreProfileSessionTap.get_time_config(dvt))
         parser: Any = PyKdebugParser()
         parser.filter_class = list(selection.classes)
@@ -958,9 +1032,9 @@ async def callstacks_live_profile_session(
     tid: ThreadID = None,
     show_tid: ShowThreadID = False,
 ) -> None:
-    """Print callstacks received from the device in real time."""
+    """Print sampled call stacks in real time, until --count or Ctrl+C."""
     async with DvtProvider(service_provider) as dvt:
-        print("Receiving time information")
+        logger.info("Receiving time information")
         time_config = cast(dict[str, object], await CoreProfileSessionTap.get_time_config(dvt))
         parser: Any = PyKdebugParser()
         _apply_time_config(parser, time_config)

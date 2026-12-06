@@ -26,6 +26,7 @@ REMOTEPAIRING_SERVICE_NAME = "_remotepairing._tcp.local."
 REMOTEPAIRING_MANUAL_PAIRING_SERVICE_NAME = "_remotepairing-manual-pairing._tcp.local."
 REMOTEPAIRING_PAIRABLE_HOST_SERVICE_NAME = "_remotepairing-pairable-host._tcp.local."
 MOBDEV2_SERVICE_NAME = "_apple-mobdev2._tcp.local."
+PAIRABLE_SERVICE_NAME = "_apple-pairable._tcp.local."
 REMOTED_SERVICE_NAME = "_remoted._tcp.local."
 OSUTILS = get_os_utils()
 DEFAULT_BONJOUR_TIMEOUT = OSUTILS.bonjour_timeout
@@ -504,8 +505,13 @@ async def browse_service(
     return instances
 
 
-async def iter_browse_service(service_type: str, timeout: float = 4.0) -> AsyncGenerator[ServiceInstance, None]:
+async def iter_browse_service(
+    service_type: str, timeout: float = 4.0, require_properties: bool = False
+) -> AsyncGenerator[ServiceInstance, None]:
     """Yield :class:`ServiceInstance` objects as they become complete (PTR + SRV + address).
+
+    ``require_properties`` also waits for the TXT record, for consumers that identify the device by
+    it: an instance is yielded once, so one yielded before its TXT arrived would never be usable.
 
     Consumers looking for a specific device can stop early (``async for`` + ``break``)
     to avoid waiting the full *timeout*. Use :func:`browse_service` to collect all
@@ -521,7 +527,11 @@ async def iter_browse_service(service_type: str, timeout: float = 4.0) -> AsyncG
     async for state in _browse_receive_loop(service_type, timeout=timeout):
         for instance in _assemble_instances(state):
             key = (instance.instance, instance.port)
-            if key not in yielded and instance.addresses:
+            if (
+                key not in yielded
+                and instance.addresses
+                and (not require_properties or instance.instance in state.txt_map)
+            ):
                 yielded.add(key)
                 yield instance
 
@@ -534,6 +544,11 @@ async def browse_remoted(
 
 async def browse_mobdev2(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> list[ServiceInstance]:
     return await browse_service(MOBDEV2_SERVICE_NAME, timeout=timeout)
+
+
+async def browse_pairable(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> list[ServiceInstance]:
+    """Browse for devices in wireless (PIN) pairing mode, e.g. an Apple TV showing its pairing screen."""
+    return await browse_service(PAIRABLE_SERVICE_NAME, timeout=timeout)
 
 
 def iter_browse_mobdev2(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> AsyncGenerator[ServiceInstance, None]:
@@ -551,8 +566,11 @@ async def browse_remotepairing(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> list
 
 
 def iter_browse_remotepairing(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> AsyncGenerator[ServiceInstance, None]:
-    """Return an async iterator over RemotePairing service instances, yielded as they become complete."""
-    return iter_browse_service(REMOTEPAIRING_SERVICE_NAME, timeout=timeout)
+    """Return an async iterator over RemotePairing service instances, yielded as they become complete.
+
+    Each instance carries its TXT properties: the ``authTag`` there is what identifies the device.
+    """
+    return iter_browse_service(REMOTEPAIRING_SERVICE_NAME, timeout=timeout, require_properties=True)
 
 
 async def browse_remotepairing_manual_pairing(timeout: float = DEFAULT_BONJOUR_TIMEOUT) -> list[ServiceInstance]:

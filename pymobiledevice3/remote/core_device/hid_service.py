@@ -4,14 +4,9 @@ HID services exposed by the Developer Disk Image's ``dtuhidd`` daemon.
 Two RemoteXPC services are wrapped here:
 
 - :class:`IndigoHIDService` (``com.apple.coredevice.hid.indigo``) — generic HID
-  events. Currently only the button path is implemented: it uses the
-  ``{messageType, payload, featureIdentifier}`` envelope that ``dtuhidd``'s
-  ``IndigoHIDServer`` recognises. Other Indigo event kinds (keyboard, scroll,
-  digitizer, vendor-defined) use Apple's *Mercury* peer-event envelope, whose
-  on-wire form we have not finished reverse-engineering — ``dtuhidd`` receives
-  our dispatch but immediately logs ``Resetting gesture state then canceling``
-  without invoking any of the known handlers. They are intentionally left out
-  until a sniff of a working ``devicectl`` invocation pins down the envelope.
+  events: buttons and touches (digitizer), both in a
+  ``{messageType, payload, featureIdentifier}`` envelope. Scroll and
+  vendor-defined events are not implemented.
 
 - :class:`UniversalHIDServiceService` (``com.apple.coredevice.hid.universalhidservice``)
   — exposes the device's already-registered HID surfaces. ``list_connected_services``
@@ -24,9 +19,10 @@ import asyncio
 import contextlib
 import struct
 import time
-from collections.abc import AsyncGenerator, Iterable
-from typing import Any, Optional
+from collections.abc import AsyncGenerator, Iterable, Sequence
+from typing import Any, NamedTuple, Optional
 
+from pymobiledevice3.remote.core_device.device_info import DeviceInfoService, select_display
 from pymobiledevice3.remote.remote_service import RemoteService
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.remote.xpc_message import XpcInt64Type, XpcUInt64Type
@@ -34,6 +30,20 @@ from pymobiledevice3.remote.xpc_message import XpcInt64Type, XpcUInt64Type
 HID_BUTTON_STATE_DOWN = 1
 HID_BUTTON_STATE_UP = 2
 HID_BUTTON_STATE_CANCELED = 3
+
+DIGITIZER_EVENT_START = 0
+DIGITIZER_EVENT_POSITION = 1
+DIGITIZER_EVENT_END = 2
+
+# A touch with an edge is a system edge gesture, e.g. swiping up from the bottom goes home
+DIGITIZER_EDGE_NONE = 0
+DIGITIZER_EDGE_TOP = 1
+DIGITIZER_EDGE_LEFT = 2
+DIGITIZER_EDGE_BOTTOM = 3
+DIGITIZER_EDGE_RIGHT = 4
+
+# Other targets are display IDs (DeviceInfoService.get_display_info)
+DIGITIZER_TARGET_MAIN_SCREEN = 0
 
 # Wire formats and authentication model for the universalhidservice touch path.
 # Decoded by sniffing Xcode-mirror sessions with ``misc/remotexpc_sniffer.py``.
@@ -61,19 +71,26 @@ HID_BUTTON_STATE_CANCELED = 3
 #        | byte  | meaning                                  |
 #        |-------|------------------------------------------|
 #        | 0     | report ID (0x09)                         |
-#        | 1-2   | constants 0x01 0x05                      |
-#        | 3     | state: 0xC2 = contact, 0x02 = release    |
-#        | 4-5   | X position (UInt16 LE)                   |
-#        | 6-7   | Y position (UInt16 LE)                   |
-#        | 8-39  | 32 reserved bytes (all 0 in captures)    |
+#        | 1     | number of contacts in this report        |
+#        | 2     | maximum contacts (constant 0x05)         |
+#        | 3-27  | five 5-byte contact slots (see below)    |
+#        | 28-39 | 12 reserved bytes (all 0 in captures)    |
 #        | 40-43 | constant 0x02 0x00 0x00 0x00             |
 #        | 44-49 | host timestamp (Mach-abs, 6 bytes LE)    |
 #        | 50-57 | 8 reserved bytes (all 0 in captures)     |
+#
+#    Each contact slot is ``[state][X: UInt16 LE][Y: UInt16 LE]``. ``state``
+#    is ``0xC0 | identity`` while touching (bits 7-6 = touch + in-range) and
+#    the bare ``identity`` (0..4) on release. The single-contact reports Xcode
+#    sends use identity 2, hence ``0xC2`` = contact, ``0x02`` = release.
 #
 #    A **tap** is one ``CONTACT`` + one ``RELEASE`` at the same (X, Y).
 #    A **drag** is a stream of ``CONTACT`` reports advancing X/Y, terminated
 #    by one ``RELEASE`` at the final position — there is no separate
 #    touch-begin/end opcode; every ``CONTACT`` is "in contact at this position".
+#    With several fingers, every report carries every contact still down,
+#    each keeping its identity, and a release is that contact reported once
+#    more without the touch bits. Layout from jkcoxson/idevice ``hid.rs``.
 #
 # 3) **Virtual keyboard** — 39-byte report (rid=0x01). Unlike the two touch
 #    surfaces this one isn't pre-registered on the device; the host has to
@@ -113,6 +130,11 @@ TOUCHSCREEN_REPORT_ID = 0x09  # mainTouchscreen — rid byte
 KEYBOARD_REPORT_ID = 0x01  # virtual keyboard — rid byte
 TOUCHSCREEN_STATE_CONTACT = 0xC2  # "contact in progress at this position"
 TOUCHSCREEN_STATE_RELEASE = 0x02  # release contact
+TOUCHSCREEN_STATE_TOUCHING = 0xC0  # touch + in-range bits, OR'd with the contact identity
+TOUCHSCREEN_CONTACT_COUNT_MAXIMUM = 5
+_TOUCHSCREEN_REPORT_SIZE = 58
+_TOUCHSCREEN_CONTACTS_OFFSET = 3
+_TOUCHSCREEN_CONTACT_SIZE = 5
 
 # _ServiceIDs of statically-registered surfaces (see ``list_connected_services``):
 DIGITIZER_SURFACE_MAIN_TOUCHSCREEN = 257  # 0x101 — true digitizer (58-byte rid=0x09)
@@ -351,25 +373,101 @@ def build_touchscreen_report(
     :param timestamp: 48-bit Mach-abs-style monotonic value (defaults to
         ``time.monotonic_ns()`` truncated to 48 bits).
     """
-    if timestamp is None:
-        timestamp = time.monotonic_ns() & ((1 << 48) - 1)
-    return (
-        bytes([TOUCHSCREEN_REPORT_ID, 0x01, 0x05, state])
-        + struct.pack("<HH", x & 0xFFFF, y & 0xFFFF)
-        + b"\x00" * 32
-        + b"\x02\x00\x00\x00"
-        + timestamp.to_bytes(6, "little")
-        + b"\x00" * 8
+    return _build_touchscreen_report([(state, x, y)], timestamp)
+
+
+class TouchscreenContact(NamedTuple):
+    """One finger in a multi-contact mainTouchscreen report."""
+
+    identity: int
+    """Stable 0..4 identity for the lifetime of this contact."""
+    x: int
+    y: int
+    touching: bool = True
+    """``False`` lifts the contact (send it once more with the same identity)."""
+
+
+def build_multitouch_report(contacts: Sequence[TouchscreenContact], timestamp: Optional[int] = None) -> bytes:
+    """Build a 58-byte mainTouchscreen report carrying up to five contacts.
+
+    Every contact still down must be in every report. To lift one, include it
+    once more with ``touching=False`` and the identity it was down with.
+    """
+    if len(contacts) > TOUCHSCREEN_CONTACT_COUNT_MAXIMUM:
+        raise ValueError(f"at most {TOUCHSCREEN_CONTACT_COUNT_MAXIMUM} contacts per report, got {len(contacts)}")
+    identities = [contact.identity for contact in contacts]
+    for identity in identities:
+        if not 0 <= identity < TOUCHSCREEN_CONTACT_COUNT_MAXIMUM:
+            raise ValueError(f"contact identity must be 0..{TOUCHSCREEN_CONTACT_COUNT_MAXIMUM - 1}, got {identity}")
+    if len(set(identities)) != len(identities):
+        raise ValueError(f"duplicate contact identity in {identities}")
+    return _build_touchscreen_report(
+        [((TOUCHSCREEN_STATE_TOUCHING if c.touching else 0) | c.identity, c.x, c.y) for c in contacts],
+        timestamp,
     )
 
 
+def _build_touchscreen_report(slots: Sequence[tuple[int, int, int]], timestamp: Optional[int]) -> bytes:
+    """Lay out ``(state, x, y)`` contact slots in a mainTouchscreen report."""
+    if timestamp is None:
+        timestamp = time.monotonic_ns() & ((1 << 48) - 1)
+    report = bytearray(_TOUCHSCREEN_REPORT_SIZE)
+    report[0:3] = bytes([TOUCHSCREEN_REPORT_ID, len(slots), TOUCHSCREEN_CONTACT_COUNT_MAXIMUM])
+    for index, (state, x, y) in enumerate(slots):
+        offset = _TOUCHSCREEN_CONTACTS_OFFSET + index * _TOUCHSCREEN_CONTACT_SIZE
+        report[offset : offset + _TOUCHSCREEN_CONTACT_SIZE] = struct.pack("<BHH", state, x & 0xFFFF, y & 0xFFFF)
+    report[40:44] = b"\x02\x00\x00\x00"
+    report[44:50] = (timestamp & ((1 << 48) - 1)).to_bytes(6, "little")
+    return bytes(report)
+
+
+def build_digitizer_event(
+    x: float,
+    y: float,
+    event_type: int,
+    *,
+    second: Optional[tuple[float, float]] = None,
+    edge: int = DIGITIZER_EDGE_NONE,
+    target: int = DIGITIZER_TARGET_MAIN_SCREEN,
+) -> dict[str, Any]:
+    """Build an ``IndigoDigitizerEvent``. Coordinates are fractions (0..1) of the screen; ``second`` is a second
+    finger."""
+    payload: dict[str, Any] = {
+        "pointOne": {"x": float(x), "y": float(y)},
+        "eventType": XpcUInt64Type(event_type),
+        "edge": XpcUInt64Type(edge),
+        "target": XpcUInt64Type(target),
+    }
+    if second is not None:
+        payload["pointTwo"] = {"x": float(second[0]), "y": float(second[1])}
+    for point in payload["pointOne"], payload.get("pointTwo", {"x": 0.0, "y": 0.0}):
+        if not (0 <= point["x"] <= 1 and 0 <= point["y"] <= 1):
+            raise ValueError(f"coordinates must be between 0 and 1, got ({point['x']}, {point['y']})")
+    return {
+        "messageType": "IndigoDigitizerEvent",
+        "payload": payload,
+        "featureIdentifier": "com.apple.coredevice.feature.remote.hid.digitizer",
+    }
+
+
 class IndigoHIDService(RemoteService):
-    """Generic HID events (currently: hardware buttons)."""
+    """Generic HID events: hardware buttons and touches."""
 
     SERVICE_NAME = "com.apple.coredevice.hid.indigo"
 
     def __init__(self, rsd: RemoteServiceDiscoveryService):
         super().__init__(rsd, self.SERVICE_NAME)
+
+    async def close(self) -> None:
+        # dtuhidd dispatches messages async; if we close immediately the FIN can arrive
+        # before the last enqueued body gets delivered to the handler and the message is
+        # dropped during channel cancel.
+        try:
+            if self._service is not None:
+                await asyncio.sleep(0.1)
+        finally:
+            # Still close when cancelled during the wait
+            await super().close()
 
     async def send_button(self, usage_page: int, usage_code: int, state: int) -> None:
         """Send an ``IndigoButtonEvent`` — a single hardware-button state change.
@@ -388,6 +486,57 @@ class IndigoHIDService(RemoteService):
             },
             "featureIdentifier": "com.apple.coredevice.feature.remote.hid.button",
         })
+
+    async def send_digitizer(
+        self,
+        x: float,
+        y: float,
+        event_type: int,
+        *,
+        second: Optional[tuple[float, float]] = None,
+        edge: int = DIGITIZER_EDGE_NONE,
+        target: int = DIGITIZER_TARGET_MAIN_SCREEN,
+    ) -> None:
+        """Send an ``IndigoDigitizerEvent``, see :func:`build_digitizer_event`."""
+        await self.service.send_request(
+            build_digitizer_event(x, y, event_type, second=second, edge=edge, target=target)
+        )
+
+    async def tap(self, x: float, y: float, hold: float = 0.05, target: int = DIGITIZER_TARGET_MAIN_SCREEN) -> None:
+        await self.send_digitizer(x, y, DIGITIZER_EVENT_START, target=target)
+        await asyncio.sleep(hold)
+        await self.send_digitizer(x, y, DIGITIZER_EVENT_END, target=target)
+
+    async def drag(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        steps: int = 20,
+        duration: float = 0.3,
+        edge: int = DIGITIZER_EDGE_NONE,
+        second: Optional[tuple[float, float, float, float]] = None,
+        target: int = DIGITIZER_TARGET_MAIN_SCREEN,
+    ) -> None:
+        """Drag from (x1, y1) to (x2, y2). ``second`` is (x1, y1, x2, y2) of a second finger, e.g. for a pinch."""
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
+        sx1, sy1, sx2, sy2 = second or (0.0, 0.0, 0.0, 0.0)
+        second_end = (sx2, sy2) if second else None
+        # Validate both ends first, so an invalid drag sends nothing
+        build_digitizer_event(x1, y1, DIGITIZER_EVENT_START, second=(sx1, sy1) if second else None)
+        build_digitizer_event(x2, y2, DIGITIZER_EVENT_END, second=second_end)
+        for i in range(steps + 1):
+            t = i / steps
+            other = (sx1 + (sx2 - sx1) * t, sy1 + (sy2 - sy1) * t) if second else None
+            event_type = DIGITIZER_EVENT_START if i == 0 else DIGITIZER_EVENT_POSITION
+            if i:
+                await asyncio.sleep(duration / steps)
+            await self.send_digitizer(
+                x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, event_type, second=other, edge=edge, target=target
+            )
+        await self.send_digitizer(x2, y2, DIGITIZER_EVENT_END, second=second_end, edge=edge, target=target)
 
 
 class UniversalHIDServiceService(RemoteService):
@@ -412,6 +561,32 @@ class UniversalHIDServiceService(RemoteService):
             "messageType": "Request",
             "payload": {"connectedServices": {}},
         })
+
+    async def touchscreen_service_id(self, display_unique_id: Optional[str]) -> int:
+        """Return the ``_ServiceID`` of the touchscreen that drives a display.
+
+        A device with several panels (a foldable) registers one touchscreen per
+        panel, each tagged with its display's ``uniqueId`` (see
+        :meth:`DeviceInfoService.get_display_info`) as ``displayUUID``: on the
+        first such device, 257 drives the cover panel and 258 the inner one.
+        Falls back to :data:`DIGITIZER_SURFACE_MAIN_TOUCHSCREEN` when no
+        touchscreen carries ``display_unique_id``.
+        """
+        if display_unique_id is not None:
+            response = await self.list_connected_services()
+            for service in response.get("connectedServices", []):
+                if service.get("displayUUID") == display_unique_id and "_ServiceID" in service:
+                    return int(service["_ServiceID"])
+        return DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+
+    async def active_touchscreen_service_id(self) -> int:
+        """Return the ``_ServiceID`` of the touchscreen of the built-in display in use.
+
+        On a foldable that is the panel currently lit (see :func:`select_display`).
+        """
+        async with DeviceInfoService(self.rsd) as info:
+            display = select_display(await info.get_display_info())
+        return await self.touchscreen_service_id(display.get("uniqueId"))
 
     async def send_report(self, service_id: int, report: bytes) -> None:
         """Deliver a raw HID report to one of the device's HID surfaces.
@@ -460,6 +635,60 @@ class UniversalHIDServiceService(RemoteService):
         sample or :data:`TOUCHSCREEN_STATE_RELEASE` to lift.
         """
         await self.send_report(service_id, build_touchscreen_report(state, x, y, timestamp))
+
+    async def send_multitouch(
+        self,
+        contacts: Sequence[TouchscreenContact],
+        service_id: int = DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+        timestamp: Optional[int] = None,
+    ) -> None:
+        """Send one mainTouchscreen report carrying up to five contacts.
+
+        See :func:`build_multitouch_report` for how contacts go down and up.
+        """
+        await self.send_report(service_id, build_multitouch_report(contacts, timestamp))
+
+    async def multi_tap(
+        self,
+        positions: Sequence[tuple[int, int]],
+        service_id: int = DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+        hold: float = 0.05,
+    ) -> None:
+        """Tap one to five (x, y) positions at once, as simultaneous fingers."""
+        await self.multi_drag([(x, y, x, y) for x, y in positions], steps=0, duration=hold, service_id=service_id)
+
+    async def multi_drag(
+        self,
+        paths: Sequence[tuple[int, int, int, int]],
+        steps: int = 30,
+        duration: float = 0.6,
+        service_id: int = DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+    ) -> None:
+        """Move one to five fingers together, each along its own straight line.
+
+        Each path is ``(x1, y1, x2, y2)``. All fingers go down at their start
+        points in one report, advance together over ``steps`` reports spread
+        across ``duration`` seconds, and lift together at their end points.
+        Two fingers moving apart zoom in, towards each other pinch, and in
+        parallel make a two-finger swipe. ``steps=0`` holds the fingers still
+        for ``duration`` (a multi-finger tap).
+        """
+        if not 1 <= len(paths) <= TOUCHSCREEN_CONTACT_COUNT_MAXIMUM:
+            raise ValueError(f"need 1..{TOUCHSCREEN_CONTACT_COUNT_MAXIMUM} contacts, got {len(paths)}")
+
+        def frame(t: float, touching: bool = True) -> list[TouchscreenContact]:
+            return [
+                TouchscreenContact(identity, round(x1 + (x2 - x1) * t), round(y1 + (y2 - y1) * t), touching)
+                for identity, (x1, y1, x2, y2) in enumerate(paths)
+            ]
+
+        await self.send_multitouch(frame(0), service_id)
+        if steps <= 0:
+            await asyncio.sleep(duration)
+        for i in range(1, max(steps, 0) + 1):
+            await asyncio.sleep(duration / steps)
+            await self.send_multitouch(frame(i / steps), service_id)
+        await self.send_multitouch(frame(1, touching=False), service_id)
 
     async def create_keyboard_service(
         self,

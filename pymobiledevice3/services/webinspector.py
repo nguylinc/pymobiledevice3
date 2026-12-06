@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Any, Callable, Optional, Union
 
 from pymobiledevice3.exceptions import (
+    AutomationSessionUnavailableError,
     ConnectionTerminatedError,
     LaunchingApplicationError,
     RemoteAutomationNotEnabledError,
@@ -28,6 +29,16 @@ WEBINSPECTORD_DISABLED_NOTIFICATION = "com.apple.webinspectord.disabled"
 # disabled, and how long to wait between attempts (see WebinspectorService._handshake).
 HANDSHAKE_RETRY_TIMEOUT = 20
 HANDSHAKE_RETRY_INTERVAL = 1
+# Safari hands out an automation page within a few seconds, including its own launch.
+AUTOMATION_SESSION_TIMEOUT = 10.0
+# Sent after every message, as a frame of its own. webinspectord reads its lockdown connection
+# with one SSLRead per socket event, into a buffer the size of what the socket held, and never
+# asks for what TLS decrypted beyond it. The end of a message whose last TLS record reached the
+# device in pieces (any message larger than the host's socket buffer or than one record) stays
+# unread until more data arrives, so on its own such a message (an evaluate carrying a long
+# script) is never answered. This frame is that data; webinspectord ignores its content.
+# MobileDevice.framework, which Safari uses, stalls the same way past one TLS record.
+BLANK_FRAME = " "
 
 
 def key_to_pid(key: str) -> int:
@@ -299,9 +310,9 @@ class WebinspectorService(LockdownService):
 
         * Web Inspector is disabled on the device.
         * The gate it puts on consecutive sessions has not elapsed: a new session is admitted only
-          about ten seconds after the previous one started, a hair longer than
-          DEFAULT_SSL_HANDSHAKE_TIMEOUT. Reattaching right after a session ended - restarting the
-          CDP bridge, or opening an automation session once inspection is done - hits this.
+          about ten seconds after the previous one started. DEFAULT_SSL_HANDSHAKE_TIMEOUT now
+          outlasts that wait, so a reattach right after a session ended - restarting the CDP bridge,
+          or opening an automation session once inspection is done - normally just waits it out.
         * It is not up yet because the device is still booting. `--reconnect` re-runs a command the
           moment lockdownd answers again, which is seconds before webinspectord serves anything.
 
@@ -366,27 +377,54 @@ class WebinspectorService(LockdownService):
                 return
             raise
 
-    async def automation_session(self, app: Application) -> AutomationSession:
+    async def automation_session(
+        self, app: Application, timeout: float = AUTOMATION_SESSION_TIMEOUT
+    ) -> AutomationSession:
         """Start a WebDriver automation session against an application.
 
         Requests a new automation session, waits for the corresponding automation page to appear,
         sets up its forwarding socket, and waits until the page reports an automation connection id.
 
         :param app: The application to automate.
+        :param timeout: Seconds to wait for each of the two steps the application has to answer.
         :returns: A connected automation session.
         :raises RemoteAutomationNotEnabledError: Remote automation is not available on the device.
+        :raises AutomationSessionUnavailableError: The application did not start the session in time,
+            typically because another client's automation session holds it.
         """
         if self.state == "WIRAutomationAvailabilityNotAvailable":
             raise RemoteAutomationNotEnabledError()
         session_id = str(uuid.uuid4()).upper()
         await self._forward_automation_session_request(session_id, app.id_)
         await self._forward_get_listing(app.id_)
-        page = await self._wait_for_page(session_id)
-        await self._forward_socket_setup(session_id, app.id_, page.id_)
-        await self._forward_get_listing(app.id_)
-        while not page.automation_connection_id:
-            await asyncio.sleep(0)
+        try:
+            page = await asyncio.wait_for(self._wait_for_page(session_id), timeout)
+            await self._forward_socket_setup(session_id, app.id_, page.id_)
+            await self._forward_get_listing(app.id_)
+            await asyncio.wait_for(self._wait_for_automation_connection(page), timeout)
+        except asyncio.TimeoutError:
+            raise self._automation_session_unavailable(app, session_id, timeout) from None
         return AutomationSession(SessionProtocol(self, session_id, app, page))
+
+    def _automation_session_unavailable(
+        self, app: Application, session_id: str, timeout: float
+    ) -> AutomationSessionUnavailableError:
+        # An application serves one automation session at a time: while another client holds it (a
+        # second pymobiledevice3, a WebDriver, a process orphaned by its parent), new requests go
+        # unanswered. The device frees it when that client's connection closes.
+        held = any(
+            page.type_ == WirTypes.AUTOMATION and page.automation_session_id != session_id
+            for page in self.application_pages.get(app.id_, {}).values()
+        )
+        if held:
+            return AutomationSessionUnavailableError(
+                f"{app.name} is already held by another automation session. Stop the other client using it "
+                f"(another pymobiledevice3 webinspector command or WebDriver), or quit {app.name} on the device "
+                f"(`pymobiledevice3 developer dvt pkill --bundle {app.bundle}`), and try again."
+            )
+        return AutomationSessionUnavailableError(
+            f"{app.name} did not start an automation session within {timeout:g} seconds"
+        )
 
     async def inspector_session(self, app: Application, page: Page) -> InspectorSession:
         """Open a Web Inspector session against a specific page of an application.
@@ -453,7 +491,7 @@ class WebinspectorService(LockdownService):
         await self.get_open_pages()
         try:
             return await asyncio.wait_for(self._wait_for_application(bundle), timeout)
-        except TimeoutError as e:
+        except asyncio.TimeoutError as e:  # not the builtin TimeoutError before Python 3.11
             raise LaunchingApplicationError() from e
 
     async def send_socket_data(self, session_id: str, app_id: str, page_id: int, data: dict[str, Any]):
@@ -765,6 +803,7 @@ class WebinspectorService(LockdownService):
             return
         try:
             await self._service.send_plist({"__selector": selector, "__argument": args})
+            await self._service.send_plist(BLANK_FRAME)
         except (ConnectionError, ConnectionTerminatedError, OSError, EOFError) as error:
             self._note_connection_lost(error)
 
@@ -774,6 +813,11 @@ class WebinspectorService(LockdownService):
                 for page in app.values():
                     if page.type_ == WirTypes.AUTOMATION and page.automation_session_id == session_id:
                         return page
+            await asyncio.sleep(0)
+
+    @staticmethod
+    async def _wait_for_automation_connection(page: Page) -> None:
+        while not page.automation_connection_id:
             await asyncio.sleep(0)
 
     async def _wait_for_application(self, bundle: str = "", app_id: str = "") -> Application:

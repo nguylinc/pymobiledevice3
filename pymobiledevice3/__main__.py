@@ -33,6 +33,7 @@ from pymobiledevice3.cli.cli_common import (
     FORCE_TUNNEL_ENV_VAR,
     NATIVE_ENV_VAR,
     RECONNECT_ANY_ENV_VAR,
+    REMOTEPAIRING_ENV_VAR,
     TUNNEL_ENV_VAR,
     UDID_ENV_VAR,
     USERSPACE_ENV_VAR,
@@ -47,6 +48,7 @@ from pymobiledevice3.exceptions import (
     ConnectionFailedError,
     ConnectionFailedToUsbmuxdError,
     ConnectionTerminatedError,
+    DeveloperDiskImageServiceError,
     DeviceNotFoundError,
     InvalidServiceError,
     NoDeviceConnectedError,
@@ -55,7 +57,8 @@ from pymobiledevice3.exceptions import (
 )
 from pymobiledevice3.lockdown import retry_create_using_usbmux
 
-ansilogs.install(logging.INFO)
+# Messages name the commands to run in `backticks`: make them stand out from the sentence
+ansilogs.install(logging.INFO, highlight_code=True)
 
 logging.getLogger("quic").setLevel(logging.CRITICAL + 1)
 logging.getLogger("asyncio").setLevel(logging.CRITICAL + 1)
@@ -75,15 +78,16 @@ INVALID_SERVICE_MESSAGE = """Failed to start service. Possible reasons are:
 - If you were trying to access a developer service (developer subcommand):
     - If your device iOS version >= 16.0:
         - Make sure you first enabled "Developer Mode" via:
-          > python3 -m pymobiledevice3 amfi enable-developer-mode
+          > pymobiledevice3 amfi enable-developer-mode
 
-    - Make sure the DeveloperDiskImage/PersonalizedImage is mounted via:
-      > python3 -m pymobiledevice3 mounter auto-mount
+    - Make sure the DeveloperDiskImage/PersonalizedImage is mounted (always needed on iOS < 17
+      and for `developer core-device`; `developer dvt` on iOS 17+ needs only Developer Mode) via:
+      > pymobiledevice3 mounter auto-mount
 
     - If your device iOS version >= 17.0:
         - An RSD tunnel is established automatically; no flag is needed.
         - On Linux/Windows with iOS 17.0-17.3, a privileged tunneld must be running:
-          > sudo python3 -m pymobiledevice3 remote tunneld
+          > sudo pymobiledevice3 remote tunneld
           https://doronz88.github.io/pymobiledevice3/guides/ios17-tunnels/
 
 - Apple removed this service, or your iOS version does not support it.
@@ -110,6 +114,7 @@ CLI_GROUPS = {
     "diagnostics": "diagnostics",
     "doctor": "doctor",
     "lockdown": "lockdown",
+    "mobilesync": "mobilesync",
     "mounter": "mounter",
     "notification": "notification",
     "pcap": "pcap",
@@ -326,6 +331,21 @@ def _report(error: PyMobileDevice3Exception) -> None:
         logger.info("Run again with -v for the full traceback (include it when reporting an issue)")
 
 
+#: Values Typer reads as true for a boolean option's environment variable (click's BoolParamType).
+_TRUE_ENV_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
+
+
+def _remotepairing_requested() -> bool:
+    """Whether the command runs with --remotepairing: on argv, or through its env var read the way Typer reads
+    it for the option, so ``PYMOBILEDEVICE3_REMOTEPAIRING=0`` means off; or with --remotepairing-host, whose
+    address the command's dependency resolved from either."""
+    return (
+        "--remotepairing" in sys.argv
+        or os.getenv(REMOTEPAIRING_ENV_VAR, "").strip().lower() in _TRUE_ENV_VALUES
+        or cli_common.resolved_remotepairing_address() is not None
+    )
+
+
 def invoke_cli_with_error_handling() -> tuple[ExitCode, bool]:
     """
     Invoke the command line interface once. Returns (exit_code, reconnectable) - reconnectable is
@@ -342,6 +362,10 @@ def invoke_cli_with_error_handling() -> tuple[ExitCode, bool]:
         # The device may be back by the next attempt (after a disconnect it may still be re-enumerating
         # while other devices are attached); usbmuxd itself being down is another matter.
         reconnectable = not isinstance(e, ConnectionFailedToUsbmuxdError)
+    except DeveloperDiskImageServiceError as e:
+        # Raised over a live RSD connection with the cause already worked out: no tunnel to retry
+        # over, and nothing INVALID_SERVICE_MESSAGE's checklist could add.
+        _report(e)
     except (InvalidServiceError, RSDRequiredError) as e:
         reason = ""
         # Both exceptions carry the device's product version (no extra device round-trip needed).
@@ -354,6 +378,7 @@ def invoke_cli_with_error_handling() -> tuple[ExitCode, bool]:
             and ("--tunnel" not in sys.argv)
             and ("--userspace" not in sys.argv)
             and ("--native" not in sys.argv)
+            and not _remotepairing_requested()
             and product_version_needs_tunnel(product_version)
         ):
             reason = "it is a developer command on an iOS 17+ device"
@@ -367,6 +392,7 @@ def invoke_cli_with_error_handling() -> tuple[ExitCode, bool]:
             and not os.getenv(USERSPACE_ENV_VAR)
             and not os.getenv(TUNNEL_ENV_VAR)
             and not os.getenv(NATIVE_ENV_VAR)
+            and not _remotepairing_requested()
             and not os.getenv(FORCE_TUNNEL_ENV_VAR)
         ):
             preferred = {
@@ -374,7 +400,8 @@ def invoke_cli_with_error_handling() -> tuple[ExitCode, bool]:
                 "userspace": "a no-root userspace tunnel",
                 "tunneld": "tunneld",
             }[default_transport_preference()]
-            logger.warning(
+            # The expected path on iOS 17+, not a problem: say what happens without alarming anyone.
+            logger.info(
                 f"Trying again over {preferred} since {reason} "
                 "(override with PYMOBILEDEVICE3_DEFAULT_FALLBACK, or --tunnel/--userspace/--native)"
             )
@@ -435,6 +462,25 @@ def main() -> ExitCode:
             return exit_code
         try:
             logger.info("Waiting for the device to be available again")
+            if _remotepairing_requested():
+                # A --remotepairing device may never appear on usbmux (an Apple TV): wait for it over bonjour,
+                # and leave the target as given (the device UDID names no RemotePairing record).
+                from pymobiledevice3.remote import userspace_tunnel
+
+                asyncio.run(
+                    userspace_tunnel.wait_for_remotepairing_device(
+                        _cli_udid(), cli_common.resolved_remotepairing_address()
+                    )
+                )
+                logger.info("Device connected")
+                continue
+            tunnel = cli_common.resolved_tunnel()
+            if tunnel is not None:
+                # A --tunnel device is back once tunneld serves it again, which over Wi-Fi is the
+                # only place it shows up.
+                asyncio.run(cli_common.wait_for_tunneld_device(tunnel))
+                logger.info("Device connected")
+                continue
             # Wait for the device the command targeted, not just any device. The target is the
             # explicit --udid / env value, or whichever device the command's dependency resolved
             # to (auto-pick or interactive prompt). RECONNECT_ANY_ENV_VAR opts out: accept the

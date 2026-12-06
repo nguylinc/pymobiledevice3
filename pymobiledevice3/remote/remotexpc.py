@@ -17,6 +17,7 @@ from hyperframe.frame import (
     Frame,
     GoAwayFrame,
     HeadersFrame,
+    PingFrame,
     RstStreamFrame,
     SettingsFrame,
     WindowUpdateFrame,
@@ -77,6 +78,10 @@ _IS_DARWIN = platform.system() == "Darwin"
 _REMOTECTL_PATH = "/usr/libexec/remotectl"
 _REMOTECTL_TIMEOUT = 10.0
 _REMOTECTL_LOCAL_UUID_RE = re.compile(r"^Local device\n\s+UUID: (?P<uuid>[0-9A-Fa-f-]{36})$", re.MULTILINE)
+# Each device remoted reaches lists the interface of its link among its properties.
+_REMOTECTL_INTERFACE_RE = re.compile(r"^\s+InterfaceName => (?P<name>\S+)$", re.MULTILINE)
+_ROUTE_PATH = "/sbin/route"
+_ROUTE_INTERFACE_RE = re.compile(r"^\s*interface: (?P<name>\S+)$", re.MULTILINE)
 
 
 @functools.cache
@@ -130,11 +135,51 @@ def remoted_handshake_uuid() -> Optional[uuid.UUID]:
     return host_remoted_uuid() if _IS_DARWIN else None
 
 
+def rsd_handshake_uuid(host: str) -> Optional[uuid.UUID]:
+    """The UUID for an RSD handshake to a user-given ``host`` (``--rsd``); ``None`` means the default.
+
+    The address ``remote start-tunnel --native`` prints is on remoted's own tunnel, where the device
+    expects remoted's UUID (see `remoted_handshake_uuid`); presenting the host id there makes iOS
+    27.2+ close every service listener. Tell such a link by the interface the kernel routes ``host``
+    through: ``remotectl dumpstate`` names the interface of every link remoted uses. Anywhere else --
+    our own tunnels, or off macOS -- `default_handshake_uuid` applies.
+    """
+    if not _IS_DARWIN:
+        return None
+    interface = route_interface(host)
+    if interface is None or interface not in parse_remotectl_interfaces(_remotectl_dumpstate()):
+        return None
+    return remoted_handshake_uuid()
+
+
+def route_interface(host: str) -> Optional[str]:
+    """The interface the kernel routes ``host`` through (macOS ``route get``); ``None`` if unknown."""
+    family = ["-inet6"] if ":" in host else []
+    try:
+        result = subprocess.run(
+            [_ROUTE_PATH, "-n", "get", *family, host],
+            capture_output=True,
+            text=True,
+            timeout=_REMOTECTL_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.debug("route unavailable: %r", e)
+        return None
+    match = _ROUTE_INTERFACE_RE.search(result.stdout)
+    return match.group("name") if match is not None else None
+
+
 def host_remoted_uuid() -> Optional[uuid.UUID]:
     """The UUID the host's ``remoted`` identifies itself with in its RSD handshake; ``None`` if unknown.
 
     ``remotectl dumpstate`` reports it without root.
     """
+    return parse_remotectl_local_uuid(_remotectl_dumpstate())
+
+
+def _remotectl_dumpstate() -> str:
+    """``remotectl dumpstate``'s output; empty if it can't be run."""
     try:
         result = subprocess.run(
             [_REMOTECTL_PATH, "dumpstate"],
@@ -145,8 +190,13 @@ def host_remoted_uuid() -> Optional[uuid.UUID]:
         )
     except (OSError, subprocess.SubprocessError) as e:
         logger.debug("remotectl unavailable: %r", e)
-        return None
-    return parse_remotectl_local_uuid(result.stdout)
+        return ""
+    return result.stdout
+
+
+def parse_remotectl_interfaces(text: str) -> set[str]:
+    """The interfaces of the links remoted uses, from ``remotectl dumpstate`` output."""
+    return {match.group("name") for match in _REMOTECTL_INTERFACE_RE.finditer(text)}
 
 
 def parse_remotectl_local_uuid(text: str) -> Optional[uuid.UUID]:
@@ -219,7 +269,7 @@ class RemoteXPCConnection:
             raise RemoteXPCHandshakeTimeoutError(
                 f"The service at {self.address[0]}:{self.address[1]} did not answer the RemoteXPC handshake."
             ) from e
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 
@@ -389,6 +439,30 @@ class RemoteXPCConnection:
         async with self._request_lock:
             await self.send_request(data, wanting_reply=True)
             return await self.receive_response()
+
+    async def ping(self) -> None:
+        """Send an HTTP/2 PING and wait for the peer to acknowledge it.
+
+        The cheapest proof that the peer is still there: answered by its HTTP/2 layer, with no XPC
+        message involved. Data frames read meanwhile are kept for the next ``receive_response()``.
+        Bound it with ``asyncio.wait_for``: a peer that left without closing never answers.
+
+        :raises ConnectionTerminatedError: If the peer closed the connection or it failed.
+        :raises StreamClosedError: If the peer sent GOAWAY instead.
+        """
+        opaque_data = uuid.uuid4().bytes[:8]
+        async with self._request_lock:
+            await self._send_frame(PingFrame(opaque_data=opaque_data))
+            while True:
+                frame = await self._receive_frame()
+                if isinstance(frame, PingFrame) and "ACK" in frame.flags and frame.opaque_data == opaque_data:
+                    return
+                if isinstance(frame, GoAwayFrame):
+                    raise StreamClosedError(f"The device closed the connection: {frame}")
+                if isinstance(frame, DataFrame):
+                    self._buffered_data_frames.append(frame)
+                else:
+                    self._apply_flow_control_frame(frame)
 
     def shell(self) -> None:
         start_ipython_shell(
@@ -577,7 +651,9 @@ class RemoteXPCConnection:
             if not isinstance(frame, DataFrame):
                 continue
 
-            if frame.stream_id % 2 == 0 and frame.body_len > 0:
+            # Replies (odd streams) spend the receive window as file transfers (even streams) do:
+            # left unreplenished, the device stops sending once a connection received 16 MiB.
+            if frame.body_len > 0:
                 await self._replenish_receive_window(frame.stream_id, frame.body_len)
 
             return frame

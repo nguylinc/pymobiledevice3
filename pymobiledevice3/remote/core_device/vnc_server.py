@@ -23,6 +23,7 @@ Protocol reference: RFC 6143 (RFB 3.8).
 
 import asyncio
 import contextlib
+import ctypes
 import hmac
 import logging
 import os
@@ -33,7 +34,7 @@ import sys
 import uuid
 import zlib
 from collections import deque
-from typing import Optional
+from typing import Any, Optional
 
 from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography.hazmat.primitives.ciphers import Cipher, modes
@@ -42,15 +43,16 @@ from pymobiledevice3.exceptions import CoreDeviceError
 from pymobiledevice3.remote.core_device import rfb_clipboard
 from pymobiledevice3.remote.core_device.aac_eld import AACELDDecoder
 from pymobiledevice3.remote.core_device.audio_player import AudioQueuePlayer
+from pymobiledevice3.remote.core_device.device_info import DeviceInfoService, display_rotation, select_display
 from pymobiledevice3.remote.core_device.display_service import (
     MEDIA_IN_USE_MESSAGE,
     DisplayService,
     is_media_in_use_error,
+    require_video_stream_support,
 )
 from pymobiledevice3.remote.core_device.hevc_rps import HevcRpsTracker, is_slice_nal
 from pymobiledevice3.remote.core_device.hid_service import (
     ASCII_TO_HID,
-    DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
     HID_BUTTON_STATE_DOWN,
     HID_BUTTON_STATE_UP,
     KEY_BACKSPACE,
@@ -77,7 +79,20 @@ from pymobiledevice3.remote.core_device.hid_service import (
     UniversalHIDServiceService,
 )
 from pymobiledevice3.remote.core_device.pasteboard_service import PasteboardContent, PasteboardMonitor
-from pymobiledevice3.remote.core_device.screen_stream import UdpMediaTransport, depacketize_hevc, open_media_receiver
+from pymobiledevice3.remote.core_device.rtp import (
+    extend_sequence,
+    rtcp_pli,
+    rtcp_receiver_report,
+    rtcp_sdes,
+    rtp_payload,
+)
+from pymobiledevice3.remote.core_device.screen_stream import (
+    UdpMediaTransport,
+    depacketize_hevc,
+    is_key_nal,
+    open_media_receiver,
+)
+from pymobiledevice3.remote.remote_service import require_service
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 
 logger = logging.getLogger(__name__)
@@ -108,16 +123,9 @@ def _resolve_decoder(choice: str):
     raise ValueError(f"unknown decoder choice: {choice!r}")
 
 
-_HEVC_NAL_IDR_W_RADL = 19
-_HEVC_NAL_IDR_N_LP = 20
-_HEVC_NAL_CRA = 21
 _HEVC_NAL_VPS = 32
 _HEVC_NAL_SPS = 33
 _HEVC_NAL_PPS = 34
-
-
-def _is_key_nal(nt: int) -> bool:
-    return nt in (_HEVC_NAL_IDR_W_RADL, _HEVC_NAL_IDR_N_LP, _HEVC_NAL_CRA)
 
 
 # RFB encoding identifiers
@@ -222,6 +230,94 @@ _CTRL_COMBO_TO_HID: dict[int, tuple[int, int]] = {
 }
 
 
+def content_size(frame_width: int, frame_height: int, display_size: Optional[tuple[int, int]]) -> tuple[int, int]:
+    """The part of a decoded frame that holds the display, cutting off the encoder's padding.
+
+    The encoder pads a frame up to a multiple of 16 without signalling it (a 1398x2034
+    foldable cover panel arrives as 1408x2048, black right and bottom), and scales a wider
+    display down to the frame's width. Same computation as serve-web's viewer.
+    """
+    if display_size is None or display_size[0] <= 0 or display_size[1] <= 0:
+        return frame_width, frame_height
+    scale = min(1.0, frame_width / display_size[0])
+    return (
+        min(frame_width, round(display_size[0] * scale)),
+        min(frame_height, round(display_size[1] * scale)),
+    )
+
+
+class _VImageBuffer(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("height", ctypes.c_size_t),
+        ("width", ctypes.c_size_t),
+        ("rowBytes", ctypes.c_size_t),
+    ]
+
+
+# vImageRotate90_ARGB8888 rotation constants, by clockwise degrees.
+_VIMAGE_ROTATE = {0: 0, 90: 3, 180: 2, -90: 1}
+_vimage_rotate90: Any = None
+
+
+def _load_vimage_rotate90() -> Any:
+    global _vimage_rotate90
+    if _vimage_rotate90 is None:
+        accelerate = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+        fn = accelerate.vImageRotate90_ARGB8888
+        fn.argtypes = [
+            ctypes.POINTER(_VImageBuffer),
+            ctypes.POINTER(_VImageBuffer),
+            ctypes.c_uint8,
+            ctypes.c_uint8 * 4,
+            ctypes.c_uint32,
+        ]
+        fn.restype = ctypes.c_ssize_t
+        _vimage_rotate90 = fn
+    return _vimage_rotate90
+
+
+def present_frame(bgra: bytes, width: int, height: int, crop: tuple[int, int], rotation: int) -> tuple[bytes, int, int]:
+    """Cut a ``width`` x ``height`` BGRA frame to its top-left ``crop`` and turn it ``rotation``
+    degrees clockwise (0/90/180/-90). Returns the new frame and its size.
+
+    Uses Accelerate's vImage, so it rotates on macOS only; elsewhere it only cuts the bottom
+    rows off.
+    """
+    crop_w, crop_h = crop
+    if (crop_w, crop_h) == (width, height) and rotation == 0:
+        return bgra, width, height
+    out_w, out_h = (crop_h, crop_w) if rotation in (90, -90) else (crop_w, crop_h)
+    if sys.platform == "darwin":
+        src = ctypes.create_string_buffer(bgra, len(bgra))
+        dst = ctypes.create_string_buffer(out_w * out_h * 4)
+        src_buf = _VImageBuffer(ctypes.cast(src, ctypes.c_void_p), crop_h, crop_w, width * 4)
+        dst_buf = _VImageBuffer(ctypes.cast(dst, ctypes.c_void_p), out_h, out_w, out_w * 4)
+        error = _load_vimage_rotate90()(
+            ctypes.byref(src_buf), ctypes.byref(dst_buf), _VIMAGE_ROTATE[rotation], (ctypes.c_uint8 * 4)(), 0
+        )
+        if error == 0:
+            return dst.raw, out_w, out_h
+        logger.debug("vImageRotate90_ARGB8888 failed: %d", error)
+    # Without vImage (serve-vnc is macOS-first): cut the padding rows, leave the rest.
+    if crop_w == width:
+        return bgra[: width * crop_h * 4], width, crop_h
+    return bgra, width, height
+
+
+def framebuffer_to_display(x: float, y: float, width: int, height: int, rotation: int) -> tuple[float, float]:
+    """Map a framebuffer point to 0..1 coordinates on the display, undoing ``present_frame``'s rotation."""
+    u = x / max(1, width - 1)
+    v = y / max(1, height - 1)
+    if rotation == 90:
+        return v, 1.0 - u
+    if rotation == -90:
+        return 1.0 - v, u
+    if rotation == 180:
+        return 1.0 - u, 1.0 - v
+    return u, v
+
+
 class _VncClient:
     """Per-connection state."""
 
@@ -265,6 +361,8 @@ class _VncClient:
         self.outbox: list[bytes] = []
         # The client advertised the Extended Clipboard pseudo-encoding (UTF-8).
         self.extended_clipboard = False
+        # Framebuffer size this client was last told (ServerInit or DesktopSize).
+        self.fb_size: tuple[int, int] = (0, 0)
 
 
 def vnc_auth_response(password: str, challenge: bytes) -> bytes:
@@ -290,7 +388,7 @@ class VncStreamServer:
         *,
         bind: str = "127.0.0.1",
         port: int = 5901,
-        display_id: int = 1,
+        display_id: Optional[int] = None,
         password: Optional[str] = None,
         audio: bool = False,
         decoder: str = "auto",
@@ -307,7 +405,33 @@ class VncStreamServer:
         self._clipboard_text: Optional[str] = None
         self._bind = bind
         self._port = port
-        self._display_id = display_id
+        # ``None``: the built-in display in use when the server starts (on a
+        # foldable, the lit panel); resolved in serve().
+        self._requested_display_id = display_id
+        self._display_id = 1 if display_id is None else display_id
+        # ``uniqueId`` of the streamed display, naming its touchscreen.
+        self._display_unique_id: Optional[str] = None
+        self._touch_service_id: Optional[int] = None
+        # Its pixel size (cuts the encoder's padding off the frames, see
+        # content_size) and the clockwise degrees that turn its frames upright
+        # (see display_rotation): a foldable's inner panel held sideways
+        # sends native-portrait frames of a landscape UI.
+        self._display_size: Optional[tuple[int, int]] = None
+        self._rotation = 0
+        # The streamed display follows the built-in display in use (a fold or
+        # unfold switches it) unless --display-id pinned one.
+        self._follow_active_display = display_id is None
+        # Last decoded frame as the decoder produced it, to present it again
+        # when the rotation changes on a static screen.
+        self._latest_raw: Optional[tuple[bytes, int, int]] = None
+        # Rotation the current framebuffer was presented with (pointer mapping).
+        self._fb_rotation = 0
+        # Video stream plumbing, restarted on a display switch.
+        self._shared_session_id = uuid.uuid4()
+        self._video_svc: Optional[DisplayService] = None
+        self._feed_task: Optional[asyncio.Task[None]] = None
+        self._rtcp_task: Optional[asyncio.Task[None]] = None
+        self._video_lock = asyncio.Lock()
         self._password = password
         self._audio_enabled = audio
         self._sender_ip = rsd.service.address[0]
@@ -402,12 +526,32 @@ class VncStreamServer:
         self._kb_service_id: Optional[int] = None
 
     # ----- HEVC -> BGRA callback marshalling --------------------------------
-    def _on_frame_from_worker(self, bgra: bytes) -> None:
-        """Called from the VT transcoder worker thread."""
+    def _new_transcoder(self, vps: bytes, sps: bytes, pps: bytes) -> Any:
+        size: dict[str, int] = {}
+
+        def on_frame(bgra: bytes) -> None:
+            self._on_frame_from_worker(bgra, size["width"], size["height"])
+
+        transcoder = self._transcoder_cls(
+            vps, sps, pps, on_frame=on_frame, on_decode_error=self._on_decode_error_from_worker
+        )
+        size.update(width=transcoder.width, height=transcoder.height)
+        return transcoder
+
+    def _present(self, bgra: bytes, width: int, height: int) -> tuple[bytes, int, int, int]:
+        rotation = self._rotation
+        frame, fb_width, fb_height = present_frame(
+            bgra, width, height, content_size(width, height, self._display_size), rotation
+        )
+        return frame, fb_width, fb_height, rotation
+
+    def _on_frame_from_worker(self, bgra: bytes, width: int, height: int) -> None:
+        """Called from the VT transcoder worker thread: crop + rotate here, off the event loop."""
         loop = self._loop
         if loop is None:
             return
-        loop.call_soon_threadsafe(self._broadcast_frame, bgra)
+        self._latest_raw = (bgra, width, height)
+        loop.call_soon_threadsafe(self._broadcast_frame, *self._present(bgra, width, height))
 
     def _on_decode_error_from_worker(self) -> None:
         """Worker-thread hook for VT decode failures / FrameDropped."""
@@ -441,12 +585,17 @@ class VncStreamServer:
         self._idr_observed = False
         self._fire_decoder_refresh(now, reason="decode-error")
 
-    def _broadcast_frame(self, bgra: bytes) -> None:
+    def _broadcast_frame(self, bgra: bytes, width: int, height: int, rotation: int) -> None:
+        if (width, height) != (self._fb_width, self._fb_height):
+            # A display switch or rotation: every client gets a DesktopSize
+            # update before the next frame (see _client_send_loop).
+            logger.info("framebuffer %dx%d", width, height)
+        self._fb_width = width
+        self._fb_height = height
+        self._fb_rotation = rotation
         self._latest_frame = bgra
         self._frames_emitted += 1
-        if not self._ready.is_set() and self._transcoder is not None:
-            self._fb_width = self._transcoder.width
-            self._fb_height = self._transcoder.height
+        if not self._ready.is_set():
             self._ready.set()
         # Sticky-keyframe two-condition clear: a clean decoded frame
         # only counts as "recovered" if we already saw the IDR fed
@@ -485,29 +634,14 @@ class VncStreamServer:
                 data = await transport.recv()
             except (OSError, asyncio.CancelledError):
                 return
-            if len(data) < 12:
-                continue
-            pt = data[1] & 0x7F
-            if 64 <= pt <= 95:
+            payload = rtp_payload(data)
+            if payload is None:
                 continue
             marker = (data[1] >> 7) & 1
-            cc = data[0] & 0x0F
-            header_len = 12 + cc * 4
-            if data[0] & 0x10:
-                ext_len = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
-                header_len += 4 + ext_len * 4
-            payload = data[header_len:]
 
             seq = int.from_bytes(data[2:4], "big")
             # Maintain the extended highest-seq for the RR keepalive.
-            cur_ext = self._rtp_highest_seq
-            cycles = (cur_ext >> 16) & 0xFFFF
-            last_seq16 = cur_ext & 0xFFFF
-            if seq < last_seq16 and (last_seq16 - seq) > 0x8000:
-                cycles = (cycles + 1) & 0xFFFF
-            new_ext = (cycles << 16) | seq
-            if cur_ext == 0 or ((new_ext - cur_ext) & 0xFFFFFFFF) < 0x80000000:
-                self._rtp_highest_seq = new_ext
+            self._rtp_highest_seq = extend_sequence(self._rtp_highest_seq, seq)
             if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
                 fu_buffer.clear()
                 au_corrupt = True
@@ -527,7 +661,7 @@ class VncStreamServer:
                     self._rps_tracker.feed_sps(cached_sps)
                 elif nt == _HEVC_NAL_PPS:
                     cached_pps = bytes(nal)
-                elif _is_key_nal(nt):
+                elif is_key_nal(nt):
                     au_is_key = True
                 current_au.append(nal)
 
@@ -570,13 +704,7 @@ class VncStreamServer:
                         and cached_pps is not None
                     ):
                         try:
-                            self._transcoder = self._transcoder_cls(
-                                cached_vps,
-                                cached_sps,
-                                cached_pps,
-                                on_frame=self._on_frame_from_worker,
-                                on_decode_error=self._on_decode_error_from_worker,
-                            )
+                            self._transcoder = self._new_transcoder(cached_vps, cached_sps, cached_pps)
                             logger.info(
                                 "VT transcoder started: HEVC %dx%d -> BGRA",
                                 self._transcoder.width,
@@ -654,22 +782,6 @@ class VncStreamServer:
                 last_stat_t = now
 
     # ----- RTCP PLI + decoder refresh ---------------------------------------
-    def _build_rtcp_pli(self) -> bytes:
-        """RTCP Picture Loss Indication (RFC 4585 §6.3.1). 12 bytes.
-
-        Asks the device's encoder to emit a fresh IDR. The PLI is what
-        gets us out from under stale long-term-reference state -- we
-        send it, the device sends a new IDR, we rebuild the decoder
-        from that IDR."""
-        return struct.pack(
-            "!BBHII",
-            0x81,  # V=2, P=0, FMT=1
-            0xCE,  # PT=206 (PSFB)
-            2,  # length = 2 (3 words after this header)
-            self._local_ssrc & 0xFFFFFFFF,
-            self._remote_ssrc & 0xFFFFFFFF,
-        )
-
     async def _send_rtcp_pli(self) -> None:
         transport = self._active_transport
         if transport is None or self._rtcp_dest is None:
@@ -677,45 +789,17 @@ class VncStreamServer:
         if not (self._local_ssrc and self._remote_ssrc):
             return
         try:
-            await transport.sendto(self._build_rtcp_pli(), *self._rtcp_dest)
+            await transport.sendto(rtcp_pli(self._local_ssrc, self._remote_ssrc), *self._rtcp_dest)
             logger.debug("sent RTCP PLI (requested fresh keyframe)")
         except OSError as exc:
             logger.debug("PLI send failed (%s)", exc)
 
-    def _build_rtcp_rr(self) -> bytes:
-        """RTCP Receiver Report (RFC 3550 §6.4.2) + SDES, byte-compatible with
-        screen_stream.py. The device's video streamConfig has RTCPTimeoutEnabled
-        with a ~25 s interval; PLIs alone don't reset it -- without periodic RRs
-        the device reaps the video session and stops emitting AUs, which froze
-        serve-vnc permanently (it has no stream-restart). One RR/s keeps it alive.
-        """
-        rr = struct.pack(
-            "!BBHII BBBB IIII",
-            0x81,  # V=2, RC=1
-            0xC9,  # PT=201 (RR)
-            7,
-            self._local_ssrc & 0xFFFFFFFF,
-            self._remote_ssrc & 0xFFFFFFFF,
-            0,  # fraction lost
-            0,
-            0,
-            0,  # 3-byte cumulative loss
-            self._rtp_highest_seq & 0xFFFFFFFF,
-            0,  # interarrival jitter
-            0,  # last SR
-            0,  # delay since last SR
-        )
-        return rr + self._build_rtcp_sdes(self._local_ssrc)
-
-    @staticmethod
-    def _build_rtcp_sdes(ssrc: int) -> bytes:
-        """Minimal SDES with an empty CNAME (matches Xcode's compound RR+SDES)."""
-        return struct.pack("!BBHI BBBB", 0x81, 0xCA, 2, ssrc & 0xFFFFFFFF, 0x01, 0x00, 0x00, 0x00)
-
     async def _rtcp_send_loop(self, transport: UdpMediaTransport) -> None:
-        """Send a video RR every second to keep the device's video session
-        alive (see _build_rtcp_rr). Not gated on packets-received: send from the
-        start so a brief no-frame window at bring-up can't let the session lapse."""
+        """Send a video RR + SDES every second, as serve-web does, to keep the device's video
+        session alive: its streamConfig has RTCPTimeoutEnabled with a ~25 s interval, and PLIs alone
+        don't reset it. Without the RRs the device reaps the session and stops emitting AUs, which
+        froze serve-vnc for good (it has no stream-restart). Not gated on packets-received: send
+        from the start so a brief no-frame window at bring-up can't let the session lapse."""
         while True:
             try:
                 await asyncio.sleep(1.0)
@@ -724,7 +808,8 @@ class VncStreamServer:
             if self._rtcp_dest is None or not (self._local_ssrc and self._remote_ssrc):
                 continue
             try:
-                await transport.sendto(self._build_rtcp_rr(), *self._rtcp_dest)
+                packet = rtcp_receiver_report(self._local_ssrc, self._remote_ssrc, self._rtp_highest_seq)
+                await transport.sendto(packet + rtcp_sdes(self._local_ssrc), *self._rtcp_dest)
             except OSError as exc:
                 logger.debug("video RTCP RR send failed (%s); socket may be torn down", exc)
                 return
@@ -848,32 +933,15 @@ class VncStreamServer:
                 data = await transport.recv()
             except (OSError, asyncio.CancelledError):
                 return
-            if len(data) < 12:
-                continue
-            pt = data[1] & 0x7F
-            if 64 <= pt <= 95:  # RTCP -- ignore
+            payload = rtp_payload(data)
+            if payload is None:
                 continue
             # Track sequence + receive count so our RR reports a sensible
             # extended-highest-seq field. Without this the device reaps
             # the audio session after 20 s (RTCPTimeoutInterval).
             self._audio_rtp_packets_received += 1
             seq = int.from_bytes(data[2:4], "big")
-            cur_ext = self._audio_rtp_highest_seq
-            cycles = (cur_ext >> 16) & 0xFFFF
-            last_seq16 = cur_ext & 0xFFFF
-            if seq < last_seq16 and (last_seq16 - seq) > 0x8000:
-                cycles = (cycles + 1) & 0xFFFF
-            new_ext = (cycles << 16) | seq
-            if cur_ext == 0 or ((new_ext - cur_ext) & 0xFFFFFFFF) < 0x80000000:
-                self._audio_rtp_highest_seq = new_ext
-            cc = data[0] & 0x0F
-            header_len = 12 + cc * 4
-            if data[0] & 0x10:  # extension
-                if header_len + 4 > len(data):
-                    continue
-                ext_len = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
-                header_len += 4 + ext_len * 4
-            payload = data[header_len:]
+            self._audio_rtp_highest_seq = extend_sequence(self._audio_rtp_highest_seq, seq)
             if not payload:
                 continue
             decoder = self._audio_decoder
@@ -913,28 +981,6 @@ class VncStreamServer:
                 pkt_count = 0
                 last_stat_t = now
 
-    def _build_audio_rtcp_rr(self) -> bytes:
-        """Audio-side counterpart of :meth:`_build_rtcp_pli` -- a minimal
-        Receiver Report. The device's audio session has
-        ``RTCPTimeoutInterval=20 s``; without these RRs the encoder
-        stops emitting silently after ~20 s."""
-        return struct.pack(
-            "!BBHII BBBB IIII",
-            0x81,  # V=2, P=0, RC=1
-            0xC9,  # PT=201 (RR)
-            7,
-            self._audio_local_ssrc & 0xFFFFFFFF,
-            self._audio_remote_ssrc & 0xFFFFFFFF,
-            0,
-            0,
-            0,
-            0,  # fraction lost / cumulative loss
-            self._audio_rtp_highest_seq & 0xFFFFFFFF,
-            0,
-            0,
-            0,  # jitter / lsr / dlsr
-        )
-
     async def _audio_rtcp_send_loop(self, transport: UdpMediaTransport) -> None:
         sent = 0
         while True:
@@ -948,7 +994,10 @@ class VncStreamServer:
             if self._audio_rtcp_dest is None:
                 continue
             try:
-                await transport.sendto(self._build_audio_rtcp_rr(), *self._audio_rtcp_dest)
+                packet = rtcp_receiver_report(
+                    self._audio_local_ssrc, self._audio_remote_ssrc, self._audio_rtp_highest_seq
+                )
+                await transport.sendto(packet, *self._audio_rtcp_dest)
                 sent += 1
                 # One log line per 30 RRs (every 30 s) confirms the
                 # session keepalive is firing -- useful when triaging
@@ -966,6 +1015,11 @@ class VncStreamServer:
                 uhs = UniversalHIDServiceService(self._rsd)
                 await uhs.connect()
                 self._uhs = uhs
+            if self._touch_service_id is None:
+                self._touch_service_id = await self._uhs.touchscreen_service_id(self._display_unique_id)
+                logger.info(
+                    "touch input -> touchscreen _ServiceID %d (display %d)", self._touch_service_id, self._display_id
+                )
 
     async def _ensure_indigo(self) -> None:
         async with self._hid_lock:
@@ -975,6 +1029,10 @@ class VncStreamServer:
                 self._indigo = ihs
 
     async def _stop_hid(self) -> None:
+        # A new stream re-publishes the HID surfaces: forget the touchscreen
+        # and the host-registered keyboard, both resolved against the old one.
+        self._touch_service_id = None
+        self._kb_service_id = None
         if self._uhs is not None:
             with contextlib.suppress(Exception):
                 await self._uhs.close()
@@ -1021,18 +1079,19 @@ class VncStreamServer:
                 await self._send_hid_button(page, code, down=bool(button_mask & mask))
         client.last_button_mask = button_mask
 
-        hid_x = max(0, min(65535, int(x * 65535 / max(1, self._fb_width - 1))))
-        hid_y = max(0, min(65535, int(y * 65535 / max(1, self._fb_height - 1))))
+        u, v = framebuffer_to_display(x, y, self._fb_width, self._fb_height, self._fb_rotation)
+        hid_x = max(0, min(65535, int(u * 65535)))
+        hid_y = max(0, min(65535, int(v * 65535)))
         pressed = bool(button_mask & 1)
         try:
             await self._ensure_hid()
-            assert self._uhs is not None
+            assert self._uhs is not None and self._touch_service_id is not None
             if pressed:
                 await self._uhs.send_touchscreen(
                     TOUCHSCREEN_STATE_CONTACT,
                     hid_x,
                     hid_y,
-                    service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+                    service_id=self._touch_service_id,
                 )
             elif client.pressed:
                 # Transition pressed -> released: send release at the
@@ -1041,7 +1100,7 @@ class VncStreamServer:
                     TOUCHSCREEN_STATE_RELEASE,
                     hid_x,
                     hid_y,
-                    service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+                    service_id=self._touch_service_id,
                 )
         except Exception:
             logger.exception("HID send failed")
@@ -1273,6 +1332,7 @@ class VncStreamServer:
         )
         w.write(server_init)
         await w.drain()
+        client.fb_size = (self._fb_width, self._fb_height)
         logger.debug("handshake: sent ServerInit (%dx%d, name=%r)", self._fb_width, self._fb_height, _SERVER_NAME)
 
     async def _client_recv_loop(self, client: _VncClient) -> None:
@@ -1421,7 +1481,6 @@ class VncStreamServer:
 
     async def _client_send_loop(self, client: _VncClient) -> None:
         loop = asyncio.get_running_loop()
-        expected = self._fb_width * self._fb_height * 4
         # Each framebuffer is width*height*4 (~14 MB at 1264x2752). Writing that
         # through the asyncio StreamWriter runs the copy+flush ON the event loop,
         # and at motion frame rates it starves ``sock_recv`` of the RTP socket
@@ -1450,8 +1509,6 @@ class VncStreamServer:
                     except BlockingIOError:
                         select.select([], [send_sock], [], 2.0)
 
-        rect_header = struct.pack(">HHHHi", 0, 0, self._fb_width, self._fb_height, _ENC_RAW)
-        header = b"\x00\x00" + struct.pack(">H", 1) + rect_header
         try:
             while True:
                 await client.wants_update.wait()
@@ -1465,6 +1522,20 @@ class VncStreamServer:
                 frame = self._latest_frame
                 if frame is None or frame is client.last_sent_frame:
                     continue
+                fb_size = (self._fb_width, self._fb_height)
+                if fb_size != client.fb_size:
+                    if _ENC_DESKTOP_SIZE not in client.encodings:
+                        logger.warning(
+                            "VNC client can't follow the framebuffer to %dx%d (no DesktopSize); reconnect it", *fb_size
+                        )
+                        return
+                    desktop_size = b"\x00\x00" + struct.pack(">HHHHHi", 1, 0, 0, *fb_size, _ENC_DESKTOP_SIZE)
+                    try:
+                        await loop.run_in_executor(None, _blocking_send, desktop_size)
+                    except (ConnectionResetError, BrokenPipeError, OSError):
+                        return
+                    client.fb_size = fb_size
+                expected = fb_size[0] * fb_size[1] * 4
                 if len(frame) != expected:
                     # SPS-locked dimensions shouldn't change mid-session, but if
                     # VT ever hands us a differently sized buffer we skip rather
@@ -1478,6 +1549,7 @@ class VncStreamServer:
                     )
                     continue
                 client.last_sent_frame = frame
+                header = b"\x00\x00" + struct.pack(">HHHHHi", 1, 0, 0, *fb_size, _ENC_RAW)
                 try:
                     await loop.run_in_executor(None, _blocking_send, header, frame)
                 except (ConnectionResetError, BrokenPipeError, OSError):
@@ -1486,14 +1558,28 @@ class VncStreamServer:
             with contextlib.suppress(OSError):
                 send_sock.close()
 
-    # ----- top-level orchestration ------------------------------------------
-    async def serve(self) -> None:
-        # 1) Start device-side video stream + open the RTP receiver on the right transport:
-        # the pytcp stack over the userspace tunnel (a host kernel socket is unreachable from
-        # the device), a host kernel socket otherwise. Generate a single client_session_id up
-        # front so the audio stream (started below) gets paired with the video session on the
-        # device -- this is what Xcode's Mirror does.
-        shared_session_id = uuid.uuid4()
+    # ----- display selection + video stream lifecycle -----------------------
+    def _apply_display(self, display: dict[str, Any]) -> bool:
+        """Make *display* (a ``get_display_info`` entry) the streamed one; True if it changed."""
+        display_id = int(display["displayId"])
+        unique_id = display.get("uniqueId")
+        size = display.get("currentMode", {}).get("size")
+        self._display_size = (round(size[0]), round(size[1])) if size and size[0] > 0 and size[1] > 0 else None
+        self._rotation = display_rotation(display)
+        if display_id == self._display_id and unique_id == self._display_unique_id:
+            return False
+        self._display_id = display_id
+        self._display_unique_id = unique_id
+        return True
+
+    async def _start_video(self) -> None:
+        """Start the device's video stream of ``self._display_id`` and the tasks that consume it.
+
+        Opens the RTP receiver on the right transport: the pytcp stack over the userspace
+        tunnel (a host kernel socket is unreachable from the device), a host kernel socket
+        otherwise. Every stream shares ``self._shared_session_id`` with the audio stream, which
+        pairs them on the device -- this is what Xcode's Mirror does.
+        """
         svc = DisplayService(self._rsd)
         await svc.connect()
         transport, receiver_ip = open_media_receiver(svc, (8 * 1024 * 1024, 4 * 1024 * 1024))
@@ -1503,7 +1589,7 @@ class VncStreamServer:
                 receiver_port=transport.port,
                 sender_ip=self._sender_ip,
                 display_id=self._display_id,
-                client_session_id=shared_session_id,
+                client_session_id=self._shared_session_id,
                 allow_rtcp_fb=self._allow_rtcp_fb,
                 ltrp_enabled=self._ltrp_enabled,
             )
@@ -1520,7 +1606,8 @@ class VncStreamServer:
             raise
         cfg = answer["connection"].get("streamConfig", {})
         logger.info(
-            "video stream up: %dx%d HEVC, sender_port=%s",
+            "video stream up: display %d, %dx%d HEVC, sender_port=%s",
+            self._display_id,
             int(cfg.get("CustomWidth", 0)),
             int(cfg.get("CustomHeight", 0)),
             cfg.get("SourcePort"),
@@ -1535,6 +1622,8 @@ class VncStreamServer:
         self._local_ssrc = int(cfg.get("RemoteSSRC", 0))
         self._remote_ssrc = int(cfg.get("LocalSSRC", 0))
         self._rtcp_dest = (self._sender_ip, source_port) if source_port else None
+        self._rtp_highest_seq = 0
+        self._video_svc = svc
         self._active_transport = transport
         if self._rtcp_dest and self._local_ssrc and self._remote_ssrc:
             logger.info(
@@ -1551,6 +1640,99 @@ class VncStreamServer:
                 self._local_ssrc,
                 self._remote_ssrc,
             )
+        self._feed_task = asyncio.create_task(self._udp_recv_and_pipe(transport))
+        # Video RR keepalive -- without this the device reaps the video session
+        # after ~25 s (RTCPTimeoutEnabled) and serve-vnc freezes with no recovery.
+        self._rtcp_task = asyncio.create_task(self._rtcp_send_loop(transport))
+
+    async def _stop_video(self) -> None:
+        """Stop consuming the video stream and close its connection (the device-side session is
+        reclaimed by the next start, or by ``stop_all_streams`` at shutdown)."""
+        for task in (self._rtcp_task, self._feed_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._rtcp_task = self._feed_task = None
+        if self._transcoder is not None:
+            with contextlib.suppress(Exception):
+                self._transcoder.close()
+            self._transcoder = None
+        if self._active_transport is not None:
+            with contextlib.suppress(Exception):
+                self._active_transport.close()
+            self._active_transport = None
+        if self._video_svc is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self._video_svc.close(), timeout=2.0)
+            self._video_svc = None
+
+    async def _switch_video(self) -> None:
+        """Restart the video stream on the newly selected display, with a fresh decoder."""
+        async with self._video_lock:
+            await self._stop_video()
+            await self._stop_hid()
+            self._refresh_pending = False
+            self._keyframe_required = False
+            self._idr_observed = False
+            self._rps_tracker.reset()
+            self._latest_raw = None
+            await self._start_video()
+
+    def _present_latest(self) -> None:
+        """Present the last decoded frame again (the rotation changed; a static screen sends none)."""
+        raw = self._latest_raw
+        if raw is not None:
+            self._broadcast_frame(*self._present(*raw))
+
+    async def _display_monitor_loop(self) -> None:
+        """Follow the streamed display's rotation and, unless pinned, the built-in display in
+        use: on a fold/unfold, switch the stream to the other panel."""
+        while True:
+            try:
+                async with DeviceInfoService(self._rsd) as info:
+                    async for update in info.display_info_updates():
+                        display = select_display(update, None if self._follow_active_display else self._display_id)
+                        previous = self._display_id
+                        previous_rotation = self._rotation
+                        if self._apply_display(display):
+                            logger.info(
+                                "active display changed %d -> %d (%s); switching stream",
+                                previous,
+                                self._display_id,
+                                display.get("name", "?"),
+                            )
+                            try:
+                                await self._switch_video()
+                            except Exception:
+                                logger.warning("stream switch to display %d failed", self._display_id, exc_info=True)
+                        elif self._rotation != previous_rotation:
+                            logger.info("display %d rotated to %d°", self._display_id, self._rotation)
+                            self._present_latest()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("display monitor failed; retrying", exc_info=True)
+            await asyncio.sleep(2.0)
+
+    # ----- top-level orchestration ------------------------------------------
+    async def serve(self) -> None:
+        require_video_stream_support(self._rsd)
+        await require_service(self._rsd, DisplayService.SERVICE_NAME)
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        # 1) Pick the display: the pinned one, or the built-in display in use.
+        try:
+            async with DeviceInfoService(self._rsd) as info:
+                display = select_display(await info.get_display_info(), self._requested_display_id)
+            self._apply_display(display)
+            logger.info("streaming display %d (%s)", self._display_id, display.get("name", "?"))
+        except Exception:
+            logger.warning("failed to query the device's displays; streaming display %d", self._display_id)
+            logger.debug("get_display_info failed", exc_info=True)
+        # 2) Start the device-side video stream.
+        await self._start_video()
+        shared_session_id = self._shared_session_id
 
         # 3) Audio stream (optional). RFB has no audio; we play the
         # decoded PCM through the host's speakers via AudioQueue. The
@@ -1603,13 +1785,8 @@ class VncStreamServer:
                 self._audio_session_id = None
 
         # 4) Background tasks.
-        loop = asyncio.get_running_loop()
-        self._loop = loop
-        feed_task = asyncio.create_task(self._udp_recv_and_pipe(transport))
         refresh_task = asyncio.create_task(self._decoder_refresh_loop())
-        # Video RR keepalive -- without this the device reaps the video session
-        # after ~25 s (RTCPTimeoutEnabled) and serve-vnc freezes with no recovery.
-        rtcp_task = asyncio.create_task(self._rtcp_send_loop(transport))
+        display_monitor_task = asyncio.create_task(self._display_monitor_loop())
         if self._audio_enabled and self._audio_transport is not None:
             audio_recv_task = asyncio.create_task(self._audio_udp_recv(self._audio_transport))
             if self._audio_rtcp_dest and self._audio_local_ssrc and self._audio_remote_ssrc:
@@ -1663,22 +1840,12 @@ class VncStreamServer:
             refresh_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await refresh_task
-            rtcp_task.cancel()
+            display_monitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await rtcp_task
-            logger.debug("shutdown: stopping VT transcoder")
-            feed_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await feed_task
+                await display_monitor_task
             if self._pli_tasks:
                 with contextlib.suppress(Exception):
                     await asyncio.wait(list(self._pli_tasks), timeout=1.0)
-            if self._transcoder is not None:
-                with contextlib.suppress(Exception):
-                    self._transcoder.close()
-                self._transcoder = None
-            with contextlib.suppress(Exception):
-                transport.close()
             if audio_recv_task is not None:
                 logger.debug("shutdown: stopping audio recv loop")
                 audio_recv_task.cancel()
@@ -1701,9 +1868,9 @@ class VncStreamServer:
             if self._audio_transport is not None:
                 with contextlib.suppress(Exception):
                     self._audio_transport.close()
-            logger.debug("shutdown: closing device stream connection")
-            with contextlib.suppress(Exception):
-                await svc.close()
+            logger.debug("shutdown: stopping video stream and VT transcoder")
+            async with self._video_lock:
+                await self._stop_video()
             # Release the device-side session, so the device clears its
             # remote-observation state and frees the camera/microphone (see
             # DisplayService.stop_all_streams).

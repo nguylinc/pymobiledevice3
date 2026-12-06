@@ -6,7 +6,23 @@ search:
 # Environment variables
 
 Every `pymobiledevice3` environment variable, what it sets, and where it is explained in depth.
-Each one is a default: the matching command-line option always wins.
+Each one is a default: where a matching command-line option exists, the option always wins.
+
+Set a variable for the current shell session like this:
+
+=== "macOS / Linux"
+
+    ```shell
+    export PYMOBILEDEVICE3_UDID=00008110-001234567890801E
+    ```
+
+=== "Windows (PowerShell)"
+
+    ```powershell
+    $env:PYMOBILEDEVICE3_UDID = "00008110-001234567890801E"
+    ```
+
+`pymobiledevice3 usbmux list` shows each connected device's UDID (its unique device identifier).
 
 ## Device selection
 
@@ -24,16 +40,38 @@ Each one is a default: the matching command-line option always wins.
 | `PYMOBILEDEVICE3_DEFAULT_FALLBACK` | `native`, `userspace` or `tunneld` | Which transport the **automatic** selection prefers, both for commands that require an RSD and for the retry the CLI performs when a command turns out to need a tunnel. Built-in default: `userspace`. An unrecognized value logs a warning and is ignored. |
 | `PYMOBILEDEVICE3_NATIVE` | `1` | Same as `--native`: piggyback Apple's `remoted` tunnel via `remotepairingd`. macOS only, no root, opt-in (see [Native remoted tunnel](network-stacks.md#native-remoted-tunnel-macos-only)). |
 | `PYMOBILEDEVICE3_USERSPACE` | `1` | Same as `--userspace`: force the in-process pure-Python userspace tunnel. |
+| `PYMOBILEDEVICE3_REMOTEPAIRING` | `1` | Same as `--remotepairing`: build the userspace tunnel over RemotePairing, found over bonjour, for a device paired with `remote pair`, e.g. an Apple TV. `PYMOBILEDEVICE3_UDID` then holds the identifier the RemotePairing record is stored under (`remote_<id>.plist`). |
+| `PYMOBILEDEVICE3_REMOTEPAIRING_HOST` | `HOST[:PORT]` | Same as `--remotepairing-host`: like `PYMOBILEDEVICE3_REMOTEPAIRING`, but connect to the device at this address instead of browsing bonjour for it. PORT defaults to 49152. |
 | `PYMOBILEDEVICE3_TUNNEL` | `UDID`, `UDID:PORT` or `UDID@HOST[:PORT]` | Same as `--tunnel`: take the tunnel from a running `tunneld`; the `@HOST` form bridges through a remote tunneld's `WS /connect`. An empty UDID picks the only tunnel, or prompts. |
 
 `--rsd`, `--tunnel`, `--userspace` and `--native` are mutually exclusive, so set at most one of
-their variables. See [iOS 17+ tunnels](ios17-tunnels.md) for when each transport applies, and
+their variables; `--remotepairing` may be combined only with `--userspace`. See
+[iOS 17+ tunnels](ios17-tunnels.md) for when each transport applies, and
 [Understanding the network stacks](network-stacks.md) for how they differ.
 
 ```shell
 # prefer the macOS native tunnel for this shell
 export PYMOBILEDEVICE3_DEFAULT_FALLBACK=native
 ```
+
+## Restore and Recovery/DFU
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `PYMOBILEDEVICE3_IPSW_DIR` | directory | Default for `--ipsw-dir` on the `restore` commands that take an IPSW: reuse a firmware build already downloaded there, and download new ones into it instead of a temporary directory. |
+| `PYMOBILEDEVICE3_USB_BACKEND` | `iokit` or `libusb` | Same as `restore --libusb` when set to `libusb`: reach Recovery/DFU devices through libusb instead of IOKit on macOS. `iokit` is only valid on macOS; other platforms always use libusb. |
+
+## Symbolication
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `PYCRASHREPORT_SERVER` | URL, e.g. `http://localhost:3993` | Default for `--symbol-server` of `crash parse`, `crash parse-latest` and `developer dvt core-profile-session stackshot`, and for `parse` of the crash shell: name frames with the symbols a [symbolicator-server](https://github.com/netanelc305/symbolicator-server) holds, before those of this host. Shared with the `pycrashreport` command. |
+
+## Output
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `NO_COLOR` | any non-empty value | Disables colored output and logs, like `--no-color` (see [no-color.org](https://no-color.org)). |
 
 ## Advanced
 

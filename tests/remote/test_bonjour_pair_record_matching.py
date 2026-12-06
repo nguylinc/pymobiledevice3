@@ -121,6 +121,24 @@ async def test_every_reachable_address_of_a_matched_device_is_returned(remotepai
     assert await get_remote_pairing_tunnel_services() == [("MINE", "10.0.0.2")]
 
 
+async def test_every_address_is_connected_by_default(remotepairing):
+    # tunneld builds a tunnel per address, so the default keeps them all.
+    remotepairing.records = {"MINE": {PEER_ALT_IRK_KEY: ALT_IRK}}
+    remotepairing.answers = [_answer(ALT_IRK, addresses=("10.0.0.1", "10.0.0.2"))]
+
+    assert await get_remote_pairing_tunnel_services() == [("MINE", "10.0.0.1"), ("MINE", "10.0.0.2")]
+
+
+async def test_first_address_only_stops_at_the_first_address_that_connects(remotepairing):
+    remotepairing.records = {"MINE": {PEER_ALT_IRK_KEY: ALT_IRK}}
+    remotepairing.answers = [_answer(ALT_IRK, addresses=("10.0.0.1", "10.0.0.2", "10.0.0.3"))]
+    remotepairing.unreachable = {"10.0.0.1"}
+
+    assert await get_remote_pairing_tunnel_services(udid="MINE", first_address_only=True) == [("MINE", "10.0.0.2")]
+    # the third address is never dialled
+    assert [attempt[1] for attempt in remotepairing.attempts] == ["10.0.0.1", "10.0.0.2"]
+
+
 async def test_record_without_alt_irk_is_skipped_with_a_single_warning(remotepairing, caplog):
     remotepairing.records = {"STALE": {"private_key": b"\x00" * 32}}
     remotepairing.answers = [_answer(ALT_IRK)]
@@ -145,6 +163,16 @@ def test_pair_setup_records_the_device_alt_irk(monkeypatch, tmp_path):
     service.save_pair_record()
 
     assert plistlib.loads(service.pair_record_path.read_bytes())[PEER_ALT_IRK_KEY] == ALT_IRK
+
+
+def test_pair_setup_records_the_alt_irk_from_back_referenced_info(monkeypatch, tmp_path):
+    # Devices compress repeated values with OPACK back-references; `model` here refers back to `name`'s
+    # value (0xA1), which opack2 < 0.2.0 could not decode, silently dropping the altIRK.
+    monkeypatch.setattr(tunnel_service, "create_pairing_records_cache_folder", lambda: tmp_path)
+    service = RemotePairingTunnelService("MINE", "10.0.0.1", 49152)
+    info = b"\xe3\x44name\x46iPhone\x45model\xa1\x46altIRK\x80" + ALT_IRK
+
+    assert service._parse_peer_alt_irk({PairingDataComponentType.INFO: info}) == ALT_IRK
 
 
 @pytest.mark.parametrize(

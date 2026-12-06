@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import datetime
 import io
 import json
@@ -27,13 +28,27 @@ from pymobiledevice3.exceptions import (
     AccessDeniedError,
     DeviceNotFoundError,
     NoDeviceConnectedError,
+    TunneldConnectionError,
     UserspaceTunnelUnavailableError,
 )
-from pymobiledevice3.lockdown import LockdownClient, TcpLockdownClient, create_using_usbmux, get_mobdev2_lockdowns
+from pymobiledevice3.lockdown import (
+    RECONNECT_RETRY_INTERVAL_SECONDS,
+    LockdownClient,
+    TcpLockdownClient,
+    create_using_mobdev2,
+    create_using_usbmux,
+    get_mobdev2_lockdowns,
+)
 from pymobiledevice3.lockdown_service_provider import LockdownServiceProvider
 from pymobiledevice3.osu.os_utils import get_os_utils
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
-from pymobiledevice3.tunneld.api import TUNNELD_DEFAULT_ADDRESS, TunneldAddress, get_tunneld_devices
+from pymobiledevice3.remote.remotexpc import rsd_handshake_uuid
+from pymobiledevice3.tunneld.api import (
+    TUNNELD_DEFAULT_ADDRESS,
+    TunneldAddress,
+    get_tunneld_device_by_udid,
+    get_tunneld_devices,
+)
 from pymobiledevice3.utils import ask_prompt, cancel_on_sigint, get_asyncio_loop, hexdump
 
 UDID_ENV_VAR = "PYMOBILEDEVICE3_UDID"
@@ -44,6 +59,9 @@ TUNNEL_ENV_VAR = "PYMOBILEDEVICE3_TUNNEL"
 USERSPACE_ENV_VAR = "PYMOBILEDEVICE3_USERSPACE"
 # macOS only: piggyback Apple's remoted tunnel via remotepairingd (no root, no Xcode).
 NATIVE_ENV_VAR = "PYMOBILEDEVICE3_NATIVE"
+# Build the no-root userspace tunnel over RemotePairing (found over bonjour) instead of USB.
+REMOTEPAIRING_ENV_VAR = "PYMOBILEDEVICE3_REMOTEPAIRING"
+REMOTEPAIRING_HOST_ENV_VAR = "PYMOBILEDEVICE3_REMOTEPAIRING_HOST"
 # Overrides which transport the automatic fallback prefers — both the required-RSD default and the
 # `__main__` retry. One of "native" (built-in default on macOS), "userspace" (built-in default
 # elsewhere), or "tunneld".
@@ -224,12 +242,41 @@ def resolved_udid() -> Optional[str]:
     return _resolved_udid
 
 
+# The --tunnel value the running command reached its device through, when it names a device
+# (an empty one picks interactively). `--reconnect` waits for that device in tunneld's listing:
+# over Wi-Fi it never appears on usbmux.
+_resolved_tunnel: Optional[str] = None
+_resolved_remotepairing_address: Optional[tuple[str, int]] = None
+
+
+def resolved_tunnel() -> Optional[str]:
+    """The ``--tunnel`` value naming the device the current command runs against, if any."""
+    return _resolved_tunnel
+
+
+def resolved_remotepairing_address() -> Optional[tuple[str, int]]:
+    """The (host, port) of --remotepairing-host, once the command's dependency resolved it."""
+    return _resolved_remotepairing_address
+
+
 def _record_resolved(provider: LockdownServiceProvider) -> LockdownServiceProvider:
     """Remember which device a service-provider dependency picked (see ``resolved_udid``)."""
     global _resolved_udid
     if provider.udid is not None:
         _resolved_udid = provider.udid
     return provider
+
+
+def _close_lockdown_at_exit(lockdown: LockdownClient) -> None:
+    """Close a network ``lockdown``, and with it its heartbeat: a command has no teardown hook to do it from."""
+    if cli_loop.is_closed() or cli_loop.is_running():
+        return  # nothing safe to run here
+    try:
+        cli_loop.run_until_complete(asyncio.wait_for(lockdown.close(), timeout=3))
+    except KeyboardInterrupt:
+        logging.getLogger(__name__).debug("closing %s at exit was interrupted", lockdown.identifier)
+    except Exception:
+        logging.getLogger(__name__).debug("closing %s at exit failed", lockdown.identifier, exc_info=True)
 
 
 cli_loop = get_asyncio_loop()
@@ -245,10 +292,13 @@ def async_command(func: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, R]:
         except asyncio.CancelledError:
             raise typer.Exit(code=130) from None
         except KeyboardInterrupt:
-            # Ensure graceful coroutine finalization on Ctrl-C; otherwise Python
-            # may report "coroutine ignored GeneratorExit" during GC shutdown.
+            # A second Ctrl-C (cancel_on_sigint already cancelled the task on the first) while the
+            # command was still cleaning up. Ensure graceful coroutine finalization; otherwise
+            # Python may report "coroutine ignored GeneratorExit" during GC shutdown. The task may
+            # hold that KeyboardInterrupt as its result, and another Ctrl-C may land during this
+            # grace period: neither is worth a traceback.
             task.cancel()
-            with suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            with suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception, KeyboardInterrupt):
                 cli_loop.run_until_complete(asyncio.wait_for(task, timeout=0.25))
             raise typer.Exit(code=130) from None
 
@@ -330,6 +380,17 @@ async def get_mobdev2_devices(udid: Optional[str] = None) -> list[TcpLockdownCli
     return []
 
 
+def _split_host_port(address: str, default_port: int) -> tuple[str, int]:
+    """Split ``HOST[:PORT]``."""
+    if address.count(":") > 1 and not address.startswith("["):
+        # bare IPv6 host without a port
+        return address, default_port
+    host, _, port = address.rpartition(":")
+    if not host or not port.isdigit():
+        host, port = address, str(default_port)
+    return host.strip("[]"), int(port)
+
+
 def _parse_tunnel_spec(tunnel: str) -> tuple[str, TunneldAddress, Optional[bool]]:
     """Split a --tunnel value into (udid, tunneld address, bridge).
 
@@ -346,14 +407,7 @@ def _parse_tunnel_spec(tunnel: str) -> tuple[str, TunneldAddress, Optional[bool]
     # removed ':UDS_PATH' spec) falls through to the clear error below
     if at_index != -1 and (colon_index == -1 or at_index < colon_index):
         udid, address = spec[:at_index], spec[at_index + 1 :]
-        if address.count(":") > 1 and not address.startswith("["):
-            # bare IPv6 host without a port
-            host, port = address, str(TUNNELD_DEFAULT_ADDRESS[1])
-        else:
-            host, _, port = address.rpartition(":")
-            if not host or not port.isdigit():
-                host, port = address, str(TUNNELD_DEFAULT_ADDRESS[1])
-        return udid, (host.strip("[]"), int(port)), True
+        return udid, _split_host_port(address, TUNNELD_DEFAULT_ADDRESS[1]), True
     udid, sep, address = spec.partition(":")
     if not sep:
         return udid, TUNNELD_DEFAULT_ADDRESS, None
@@ -370,6 +424,12 @@ async def _tunneld(udid: Optional[str] = None) -> Optional[RemoteServiceDiscover
         return
 
     udid, tunneld_address, bridge = _parse_tunnel_spec(udid)
+    if udid != "":
+        # tunneld keys a Wi-Fi tunnel by the identifier of its RemotePairing record, while the RSD
+        # reports the device UDID: take a key tunneld lists as is, else match each tunnel's RSD below.
+        by_key = await get_tunneld_device_by_udid(udid, tunneld_address, bridge=bridge)
+        if by_key is not None:
+            return by_key
     rsds = await get_tunneld_devices(tunneld_address, bridge=bridge)
     if len(rsds) == 0:
         raise NoDeviceConnectedError()
@@ -392,6 +452,21 @@ async def _tunneld(udid: Optional[str] = None) -> Optional[RemoteServiceDiscover
         await rsd.close()
 
     return service_provider
+
+
+async def wait_for_tunneld_device(tunnel: str) -> None:
+    """Wait until tunneld serves the device a ``--tunnel`` value names (the ``--reconnect`` wait).
+
+    :param tunnel: a ``--tunnel`` value naming a device (see `resolved_tunnel`).
+    """
+    while True:
+        # No tunnel for it yet, or tunneld itself not up: both may change.
+        with suppress(NoDeviceConnectedError, DeviceNotFoundError, TunneldConnectionError):
+            rsd = await _tunneld(tunnel)
+            if rsd is not None:
+                await rsd.close()
+                return
+        await asyncio.sleep(RECONNECT_RETRY_INTERVAL_SECONDS)
 
 
 def _cli_udid() -> Optional[str]:
@@ -518,12 +593,39 @@ def make_rsd_dependency(*, allow_none: bool) -> Callable[..., Optional[RemoteSer
                     Establish the iOS 17+ tunnel in-process with a pure-Python userspace network stack, so NO
                     root/admin is required. Downloads (device->host, e.g. fetch-symbols) run at roughly the
                     kernel tunnel's throughput; host->device transfers (DDI mounts, file pushes) are slower, as
-                    their send segments are kept small for reliable delivery through the pure-Python path. Use
-                    when you cannot run a privileged tunnel.
+                    their send segments are kept small for reliable delivery through the pure-Python path. This
+                    is already the default transport; pass it to force it over an environment override.
                 """),
                 rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
             ),
         ] = False,
+        remotepairing: Annotated[
+            bool,
+            typer.Option(
+                "--remotepairing",
+                envvar=REMOTEPAIRING_ENV_VAR,
+                help=dedent("""\
+                    Build the no-root userspace tunnel over RemotePairing instead of USB, for a device paired
+                    over the network with `remote pair` (e.g. an Apple TV, on Wi-Fi or Ethernet). Found over
+                    bonjour; --udid names the identifier the RemotePairing record is stored under
+                    (remote_<id>.plist), required when there are several. Implies --userspace; mutually
+                    exclusive with --rsd/--tunnel/--native.
+                """),
+                rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+            ),
+        ] = False,
+        remotepairing_host: Annotated[
+            Optional[str],
+            typer.Option(
+                metavar="HOST[:PORT]",
+                envvar=REMOTEPAIRING_HOST_ENV_VAR,
+                help=dedent("""\
+                    Like --remotepairing, but connect to the device at this address instead of browsing bonjour
+                    for it, e.g. over a VPN. PORT defaults to 49152.
+                """),
+                rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+            ),
+        ] = None,
         native: Annotated[
             bool,
             typer.Option(
@@ -550,6 +652,25 @@ def make_rsd_dependency(*, allow_none: bool) -> Callable[..., Optional[RemoteSer
         explicit_tunnel_sources = sum([rsd is not None, tunnel is not None, userspace, native])
         if explicit_tunnel_sources > 1:
             ctx.fail("Illegal usage: --rsd, --tunnel, --userspace and --native are mutually exclusive.")
+        remotepairing = remotepairing or remotepairing_host is not None
+        if remotepairing and (rsd is not None or tunnel is not None or native):
+            ctx.fail("Illegal usage: --remotepairing is mutually exclusive with --rsd, --tunnel and --native.")
+
+        if remotepairing:
+            # Explicit RemotePairing: no usbmux lookup (a device that is only on the network has none), so the
+            # target comes straight from --udid / the env var: the identifier of its RemotePairing record.
+            from pymobiledevice3.remote import userspace_tunnel
+
+            global _resolved_remotepairing_address
+            if remotepairing_host is not None:
+                _resolved_remotepairing_address = _split_host_port(
+                    remotepairing_host, userspace_tunnel.REMOTEPAIRING_DEFAULT_PORT
+                )
+            return cli_loop.run_until_complete(
+                userspace_tunnel.establish_userspace_rsd(
+                    serial=_cli_udid(), remotepairing=True, remotepairing_address=_resolved_remotepairing_address
+                )
+            )
 
         if native:
             serial = _resolve_target_serial(_cli_udid())
@@ -559,10 +680,13 @@ def make_rsd_dependency(*, allow_none: bool) -> Callable[..., Optional[RemoteSer
 
         # Explicit tunnel sources take precedence.
         if rsd is not None:
-            rsd_service = RemoteServiceDiscoveryService(rsd)
+            handshake_uuid = rsd_handshake_uuid(rsd[0])
+            rsd_service = RemoteServiceDiscoveryService(rsd, handshake_uuid=handshake_uuid)
             cli_loop.run_until_complete(rsd_service.connect())
             return rsd_service
         if tunnel is not None:
+            global _resolved_tunnel
+            _resolved_tunnel = tunnel if _parse_tunnel_spec(tunnel)[0] else None
             return cli_loop.run_until_complete(_tunneld(tunnel))
 
         # Opt-in userspace tunnel (--userspace / PYMOBILEDEVICE3_USERSPACE): establish the
@@ -659,6 +783,89 @@ def any_service_provider_dependency(
             rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
         ),
     ] = False,
+    mobdev2_host: Annotated[
+        Optional[str],
+        typer.Option(
+            metavar="HOSTNAME",
+            help="Connect over mobdev2 to the device at this hostname or IP address, without browsing for it.",
+            rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+        ),
+    ] = None,
+    usbmux: Annotated[
+        Optional[str],
+        typer.Option(
+            envvar=USBMUX_ENV_VARS,
+            help=USBMUX_OPTION_HELP,
+            rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+        ),
+    ] = None,
+    udid: Annotated[
+        Optional[str],
+        typer.Option(
+            envvar=UDID_ENV_VAR,
+            help="Target device UDID (defaults to the first USB device).",
+            rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+        ),
+    ] = None,
+) -> LockdownServiceProvider:
+    if is_invoked_for_completion():
+        # prevent lockdown connection establishment when in autocomplete mode
+        return  # type: ignore[return-value]
+
+    if mobdev2_host is not None and (mobdev2 or rsd_service_provider is not None):
+        raise typer.BadParameter(
+            "--mobdev2-host is mutually exclusive with --mobdev2, --rsd, --tunnel, --userspace and --native."
+        )
+
+    if rsd_service_provider is not None:
+        return _record_resolved(rsd_service_provider)
+
+    if mobdev2_host is not None:
+        device = cli_loop.run_until_complete(create_using_mobdev2(mobdev2_host, udid=udid))
+        atexit.register(_close_lockdown_at_exit, device)
+        return _record_resolved(device)
+
+    if mobdev2:
+        devices = cli_loop.run_until_complete(get_mobdev2_devices(udid=udid))
+        if not devices:
+            raise NoDeviceConnectedError()
+
+        device = devices[0] if len(devices) == 1 else _prompt_device(devices)
+        atexit.register(_close_lockdown_at_exit, device)
+        return _record_resolved(device)
+
+    return _usbmux_service_provider(udid, usbmux)
+
+
+def _usbmux_service_provider(
+    udid: Optional[str], usbmux: Optional[str], autopair: bool = True
+) -> LockdownServiceProvider:
+    """Connect to ``udid``, the only USB device, or the USB device the user picks."""
+    if udid is not None:
+        return _record_resolved(
+            cli_loop.run_until_complete(create_using_usbmux(serial=udid, autopair=autopair, usbmux_address=usbmux))
+        )
+
+    devices = cli_loop.run_until_complete(
+        usbmuxd.select_devices_by_connection_type(connection_type="USB", usbmux_address=usbmux)
+    )
+    if len(devices) <= 1:
+        return _record_resolved(
+            cli_loop.run_until_complete(create_using_usbmux(autopair=autopair, usbmux_address=usbmux))
+        )
+
+    lockdownds = [
+        cli_loop.run_until_complete(create_using_usbmux(serial=device.serial, autopair=autopair, usbmux_address=usbmux))
+        for device in devices
+    ]
+    return _record_resolved(_prompt_device(lockdownds))
+
+
+def no_autopair_service_provider_dependency(
+    rsd_service_provider: Annotated[
+        Optional[RemoteServiceDiscoveryService],
+        Depends(make_rsd_dependency(allow_none=True)),
+    ] = None,
     usbmux: Annotated[
         Optional[str],
         typer.Option(
@@ -683,54 +890,7 @@ def any_service_provider_dependency(
     if rsd_service_provider is not None:
         return _record_resolved(rsd_service_provider)
 
-    if mobdev2:
-        devices = cli_loop.run_until_complete(get_mobdev2_devices(udid=udid))
-        if not devices:
-            raise NoDeviceConnectedError()
-
-        if len(devices) == 1:
-            return _record_resolved(devices[0])
-
-        return _record_resolved(_prompt_device(devices))
-
-    if udid is not None:
-        return _record_resolved(cli_loop.run_until_complete(create_using_usbmux(serial=udid, usbmux_address=usbmux)))
-
-    devices = cli_loop.run_until_complete(
-        usbmuxd.select_devices_by_connection_type(connection_type="USB", usbmux_address=usbmux)
-    )
-    if len(devices) <= 1:
-        return _record_resolved(cli_loop.run_until_complete(create_using_usbmux(usbmux_address=usbmux)))
-
-    lockdownds = [
-        cli_loop.run_until_complete(create_using_usbmux(serial=device.serial, usbmux_address=usbmux))
-        for device in devices
-    ]
-    return _record_resolved(_prompt_device(lockdownds))
-
-
-def no_autopair_service_provider_dependency(
-    rsd_service_provider: Annotated[
-        Optional[RemoteServiceDiscoveryService],
-        Depends(make_rsd_dependency(allow_none=True)),
-    ] = None,
-    udid: Annotated[
-        Optional[str],
-        typer.Option(
-            envvar=UDID_ENV_VAR,
-            help="Target device UDID (defaults to the first USB device).",
-            rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
-        ),
-    ] = None,
-) -> LockdownServiceProvider:
-    if is_invoked_for_completion():
-        # prevent lockdown connection establishment when in autocomplete mode
-        return  # type: ignore[return-value]
-
-    if rsd_service_provider is not None:
-        return _record_resolved(rsd_service_provider)
-
-    return _record_resolved(cli_loop.run_until_complete(create_using_usbmux(serial=udid, autopair=False)))
+    return _usbmux_service_provider(udid, usbmux, autopair=False)
 
 
 def _narrow_to_lockdown_client(ctx: typer.Context, service_provider: LockdownServiceProvider) -> LockdownClient:
@@ -759,9 +919,28 @@ def no_autopair_lockdown_client_dependency(
     return _narrow_to_lockdown_client(ctx, service_provider)
 
 
+def rsd_service_provider_dependency(
+    rsd_service_provider: Annotated[
+        RemoteServiceDiscoveryService,
+        Depends(make_rsd_dependency(allow_none=False)),
+    ],
+    udid: Annotated[
+        Optional[str],
+        typer.Option(
+            envvar=UDID_ENV_VAR,
+            help="Target device UDID; with --remotepairing, the identifier its RemotePairing record is stored under.",
+            rich_help_panel=DEVICE_OPTIONS_PANEL_TITLE,
+        ),
+    ] = None,
+) -> RemoteServiceDiscoveryService:
+    """The RSD of a command that needs nothing else. The tunnel dependency reads --udid itself
+    (`_cli_udid`); declaring it here lets these commands accept it, as the lockdown ones do."""
+    return rsd_service_provider
+
+
 RSDServiceProviderDep = Annotated[
     RemoteServiceDiscoveryService,
-    Depends(make_rsd_dependency(allow_none=False)),
+    Depends(rsd_service_provider_dependency),
 ]
 
 ServiceProviderDep = Annotated[

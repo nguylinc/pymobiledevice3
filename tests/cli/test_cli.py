@@ -1,7 +1,11 @@
+import asyncio
 import io
+import logging
+import os
 import re
 import subprocess
 import sys
+from typing import Optional
 
 import pytest
 import typer
@@ -9,6 +13,13 @@ from typer.core import TyperGroup
 from typer.testing import CliRunner
 
 from pymobiledevice3 import __main__
+from pymobiledevice3.cli import cli_common
+from pymobiledevice3.exceptions import (
+    DeviceNotFoundError,
+    NoDeviceConnectedError,
+    RSDRequiredError,
+    TunneldConnectionError,
+)
 
 pytestmark = [pytest.mark.cli]
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -47,6 +58,69 @@ def test_mutually_exclusive_rsd_tunnel_renders_usage_error():
     assert result.exit_code == 2
     assert "mutually exclusive with --tunnel" in ANSI_ESCAPE.sub("", result.output)
     assert "Traceback" not in result.output
+
+
+def test_remotepairing_conflicts_with_an_explicit_tunnel():
+    result = CliRunner().invoke(__main__.app, ["developer", "dvt", "ls", "/", "--remotepairing", "--tunnel", "x"])
+
+    assert result.exit_code == 2
+    assert "--remotepairing is mutually exclusive" in ANSI_ESCAPE.sub("", result.output)
+
+
+def test_remotepairing_builds_the_userspace_tunnel_for_the_named_record(monkeypatch):
+    # No usbmux lookup either: a device that is only on the network has none.
+    from pymobiledevice3.remote import userspace_tunnel
+
+    calls = []
+
+    async def establish_userspace_rsd(**kwargs):
+        calls.append(kwargs)
+        return "rsd"
+
+    def no_usbmux(serial):
+        raise AssertionError("--remotepairing must not resolve the target through usbmux")
+
+    monkeypatch.setattr(userspace_tunnel, "establish_userspace_rsd", establish_userspace_rsd)
+    monkeypatch.setattr(cli_common, "_resolve_target_serial", no_usbmux)
+    monkeypatch.setattr(sys, "argv", ["pymobiledevice3", "--udid", "PAIRING-ID"])
+    rsd_dependency = cli_common.make_rsd_dependency(allow_none=True)
+
+    rsd = rsd_dependency(ctx=None, rsd=None, tunnel=None, userspace=False, remotepairing=True, native=False)
+
+    assert rsd == "rsd"
+    assert calls == [{"serial": "PAIRING-ID", "remotepairing": True, "remotepairing_address": None}]
+
+
+@pytest.mark.parametrize(
+    ("host", "address"),
+    [
+        ("phone.example", ("phone.example", 49152)),
+        ("192.0.2.1:6000", ("192.0.2.1", 6000)),
+        ("2001:db8::1", ("2001:db8::1", 49152)),
+        ("[2001:db8::1]:6000", ("2001:db8::1", 6000)),
+    ],
+)
+def test_remotepairing_host_connects_to_that_address(monkeypatch, host, address):
+    from pymobiledevice3.remote import userspace_tunnel
+
+    calls = []
+
+    async def establish_userspace_rsd(**kwargs):
+        calls.append(kwargs)
+        return "rsd"
+
+    monkeypatch.setattr(userspace_tunnel, "establish_userspace_rsd", establish_userspace_rsd)
+    monkeypatch.setattr(cli_common, "_resolved_remotepairing_address", None)
+    monkeypatch.setattr(sys, "argv", ["pymobiledevice3"])
+    monkeypatch.delenv(cli_common.UDID_ENV_VAR, raising=False)
+    rsd_dependency = cli_common.make_rsd_dependency(allow_none=True)
+
+    rsd_dependency(
+        ctx=None, rsd=None, tunnel=None, userspace=False, remotepairing=False, remotepairing_host=host, native=False
+    )
+
+    assert calls == [{"serial": None, "remotepairing": True, "remotepairing_address": address}]
+    assert cli_common.resolved_remotepairing_address() == address
 
 
 def test_cli_from_python_m_with_invalid_option():
@@ -290,6 +364,85 @@ def test_reconnect_waits_for_the_target_device(monkeypatch):
     assert captured.get("serial") == "TARGET-UDID"
 
 
+def test_reconnect_with_remotepairing_waits_over_bonjour(monkeypatch):
+    """A --remotepairing device may never appear on usbmux: `--reconnect` waits for it over bonjour, and the
+    re-run keeps targeting its RemotePairing record rather than a stamped device UDID."""
+    from pymobiledevice3.remote import userspace_tunnel
+
+    _patch_isolated_asyncio_run(monkeypatch)
+    waited: list[tuple[Optional[str], Optional[tuple[str, int]]]] = []
+
+    async def wait_for_remotepairing_device(serial, address):
+        waited.append((serial, address))
+        return serial
+
+    async def no_usbmux(*args, **kwargs):
+        raise AssertionError("--reconnect with --remotepairing must not wait on usbmux")
+
+    invocations = iter([(__main__.ExitCode.ERROR, True), (__main__.ExitCode.SUCCESS, False)])
+    monkeypatch.setattr(__main__, "invoke_cli_with_error_handling", lambda: next(invocations))
+    monkeypatch.setattr(__main__, "RECONNECT", True)
+    monkeypatch.setattr(__main__, "retry_create_using_usbmux", no_usbmux)
+    monkeypatch.setattr(userspace_tunnel, "wait_for_remotepairing_device", wait_for_remotepairing_device)
+    monkeypatch.delenv(cli_common.UDID_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["pymobiledevice3", "--reconnect", "remote", "rsd-info", "--remotepairing", "--udid", "REC"]
+    )
+
+    __main__.main()
+
+    assert waited == [("REC", None)]
+    assert cli_common.UDID_ENV_VAR not in os.environ
+
+
+def test_reconnect_with_remotepairing_host_waits_at_that_address(monkeypatch):
+    from pymobiledevice3.remote import userspace_tunnel
+
+    _patch_isolated_asyncio_run(monkeypatch)
+    waited = []
+
+    async def wait_for_remotepairing_device(serial, address):
+        waited.append((serial, address))
+        return serial
+
+    invocations = iter([(__main__.ExitCode.ERROR, True), (__main__.ExitCode.SUCCESS, False)])
+    monkeypatch.setattr(__main__, "invoke_cli_with_error_handling", lambda: next(invocations))
+    monkeypatch.setattr(__main__, "RECONNECT", True)
+    monkeypatch.setattr(userspace_tunnel, "wait_for_remotepairing_device", wait_for_remotepairing_device)
+    monkeypatch.setattr(cli_common, "_resolved_remotepairing_address", ("192.0.2.1", 49152))
+    monkeypatch.delenv(cli_common.UDID_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["pymobiledevice3", "--reconnect", "remote", "rsd-info", "--remotepairing-host", "192.0.2.1"]
+    )
+
+    __main__.main()
+
+    assert waited == [(None, ("192.0.2.1", 49152))]
+
+
+@pytest.mark.parametrize(
+    ("argv", "env", "address", "expected"),
+    [
+        ([], "0", None, False),
+        ([], "false", None, False),
+        ([], "1", None, True),
+        (["--remotepairing"], None, None, True),
+        ([], None, ("h", 49152), True),
+        ([], None, None, False),
+    ],
+)
+def test_remotepairing_env_var_is_read_like_the_option(monkeypatch, argv, env, address, expected):
+    # PYMOBILEDEVICE3_REMOTEPAIRING=0 leaves --remotepairing off, so it must not skip the automatic tunnel retry either.
+    monkeypatch.setattr(sys, "argv", ["pymobiledevice3", *argv])
+    monkeypatch.setattr(cli_common, "_resolved_remotepairing_address", address)
+    if env is None:
+        monkeypatch.delenv(cli_common.REMOTEPAIRING_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(cli_common.REMOTEPAIRING_ENV_VAR, env)
+
+    assert __main__._remotepairing_requested() is expected
+
+
 def test_reconnect_any_accepts_first_available_device(monkeypatch, caplog):
     """With RECONNECT_ANY_ENV_VAR set, `--reconnect` must accept the first available device (no
     serial filter), warn about the UDID mismatch, and retarget the re-invocation at it."""
@@ -360,6 +513,29 @@ def test_non_reconnectable_error_fails_the_process(monkeypatch):
     assert __main__.main() == __main__.ExitCode.ERROR
 
 
+def test_rsd_retry_is_announced_as_info_not_a_warning(monkeypatch, caplog, no_transport_env):
+    """Retrying over a tunnel is the normal path for developer commands on iOS 17+, so it must not
+    read as a problem."""
+    calls = []
+
+    def needs_rsd_once(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RSDRequiredError("TARGET-UDID", "27.2")
+
+    monkeypatch.setattr(__main__, "app", needs_rsd_once)
+    monkeypatch.setattr(__main__, "RECONNECT", False)
+    monkeypatch.delenv(cli_common.UDID_ENV_VAR, raising=False)
+    monkeypatch.setenv(cli_common.FORCE_TUNNEL_ENV_VAR, "")
+
+    with caplog.at_level(logging.INFO, logger=__main__.logger.name):
+        assert __main__.main() == __main__.ExitCode.SUCCESS
+
+    assert len(calls) == 2
+    retry = [record for record in caplog.records if record.message.startswith("Trying again over")]
+    assert [record.levelno for record in retry] == [logging.INFO]
+
+
 def test_app_returning_without_raising_is_a_success(monkeypatch):
     """A command that returns without raising (a real Typer app instead exits earlier via its
     own SystemExit(0)) must still resolve to ExitCode.SUCCESS."""
@@ -385,7 +561,11 @@ def test_tunneld_device_not_found_names_the_tunneld_instance(monkeypatch):
     async def fake_get_tunneld_devices(address, bridge=None):
         return [_FakeRsd()]
 
+    async def no_tunnel_under_that_key(udid, address, bridge=None):
+        return None
+
     monkeypatch.setattr(cli_common, "get_tunneld_devices", fake_get_tunneld_devices)
+    monkeypatch.setattr(cli_common, "get_tunneld_device_by_udid", no_tunnel_under_that_key)
 
     # A private loop, not asyncio.run: its cleanup unsets the main-thread event loop and breaks
     # later sync tests on Python 3.9 (see _patch_isolated_asyncio_run above).
@@ -398,6 +578,30 @@ def test_tunneld_device_not_found_names_the_tunneld_instance(monkeypatch):
 
     assert exc_info.value.udid == "TARGET-UDID"
     assert str(exc_info.value) == ("Device not found: tunneld (127.0.0.1:1234) serves no tunnel for udid TARGET-UDID")
+
+
+def test_tunneld_finds_a_wifi_tunnel_by_its_pairing_identifier(monkeypatch):
+    """tunneld keys a Wi-Fi tunnel by the pairing identifier, while its RSD reports the device UDID."""
+    import asyncio
+
+    asked = []
+
+    async def get_tunneld_device_by_udid(udid, address, bridge=None):
+        asked.append(udid)
+        return "rsd-under-key" if udid == "PAIRING-ID" else None
+
+    async def every_tunnel(address, bridge=None):
+        raise AssertionError("a tunnel found by its key needs no listing")
+
+    monkeypatch.setattr(cli_common, "get_tunneld_device_by_udid", get_tunneld_device_by_udid)
+    monkeypatch.setattr(cli_common, "get_tunneld_devices", every_tunnel)
+
+    loop = asyncio.new_event_loop()
+    try:
+        assert loop.run_until_complete(cli_common._tunneld("PAIRING-ID")) == "rsd-under-key"
+    finally:
+        loop.close()
+    assert asked == ["PAIRING-ID"]
 
 
 def test_native_tunnel_device_not_found_is_reconnectable(monkeypatch):
@@ -448,6 +652,56 @@ def test_reconnect_reuses_interactively_selected_device(monkeypatch):
     assert captured.get("serial") == "PROMPTED-UDID"
     # Stamped so the re-invocation resolves the same device instead of prompting/auto-picking.
     assert os.environ[cli_common.UDID_ENV_VAR] == "PROMPTED-UDID"
+
+
+def test_reconnect_waits_for_a_tunnel_device_in_tunneld_not_on_usbmux(monkeypatch):
+    """Over Wi-Fi a --tunnel device never appears on usbmux: waiting for it there would never end."""
+    waited_for = []
+
+    async def fake_wait_for_tunneld_device(tunnel: str) -> None:
+        waited_for.append(tunnel)
+
+    async def usbmux_must_not_be_asked(*args, **kwargs):
+        raise AssertionError("waited on usbmux for a --tunnel device")
+
+    invocations = iter([(__main__.ExitCode.ERROR, True), (__main__.ExitCode.SUCCESS, False)])
+    monkeypatch.setattr(__main__, "invoke_cli_with_error_handling", lambda: next(invocations))
+    monkeypatch.setattr(__main__, "RECONNECT", True)
+    monkeypatch.setattr(__main__, "retry_create_using_usbmux", usbmux_must_not_be_asked)
+    monkeypatch.setattr(cli_common, "wait_for_tunneld_device", fake_wait_for_tunneld_device)
+    monkeypatch.setattr(cli_common, "_resolved_tunnel", "TARGET-UDID:1234")  # as recorded on dependency resolution
+    monkeypatch.delenv(cli_common.REMOTEPAIRING_ENV_VAR, raising=False)
+    monkeypatch.setattr(sys, "argv", ["pymobiledevice3", "--reconnect", "developer", "dvt", "ls", "/"])
+
+    assert __main__.main() == __main__.ExitCode.SUCCESS
+
+    assert waited_for == ["TARGET-UDID:1234"]
+
+
+async def test_the_tunneld_wait_polls_until_the_device_is_served(monkeypatch):
+    class _FakeRsd:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    rsd = _FakeRsd()
+    answers = iter([NoDeviceConnectedError(), DeviceNotFoundError("TARGET-UDID"), TunneldConnectionError(), rsd])
+
+    async def fake_tunneld(tunnel):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(cli_common, "_tunneld", fake_tunneld)
+    monkeypatch.setattr(cli_common, "RECONNECT_RETRY_INTERVAL_SECONDS", 0)
+
+    await asyncio.wait_for(cli_common.wait_for_tunneld_device("TARGET-UDID"), 5.0)
+
+    # Served again, and the connection the check made is released.
+    assert rsd.closed
+    assert next(answers, None) is None
 
 
 def test_service_provider_dependency_records_resolved_udid(monkeypatch):
@@ -632,7 +886,7 @@ def test_core_device_read_file_prints_to_stdout_without_output(monkeypatch, no_t
     class _FakeRsd:
         udid = "FAKE-UDID"
 
-        def __init__(self, address):
+        def __init__(self, address, handshake_uuid=None):
             pass
 
         async def connect(self):

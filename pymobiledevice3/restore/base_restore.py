@@ -1,14 +1,15 @@
 import logging
 from enum import Enum
-from typing import Any, Optional, cast
+from typing import Any, Optional
 
+from ipsw_parser.build_identity import BuildIdentity
 from ipsw_parser.exceptions import NoSuchBuildIdentityError
 from ipsw_parser.ipsw import IPSW
 
 from pymobiledevice3.exceptions import PyMobileDevice3Exception
 from pymobiledevice3.restore.device import Device
 from pymobiledevice3.restore.img4 import stitch_component
-from pymobiledevice3.restore.tss import TSSResponse
+from pymobiledevice3.restore.tss import AP_MANIFEST_PROPERTIES, TSSResponse
 from pymobiledevice3.utils import current_task_name
 
 RESTORE_VARIANT_ERASE_INSTALL = "Erase Install (IPSW)"
@@ -23,7 +24,12 @@ class Behavior(Enum):
 
 class BaseRestore:
     def __init__(
-        self, ipsw: IPSW, device: Device, tss: Optional[dict[str, Any]] = None, behavior: Behavior = Behavior.Update
+        self,
+        ipsw: IPSW,
+        device: Device,
+        tss: Optional[dict[str, Any]] = None,
+        behavior: Behavior = Behavior.Update,
+        variant: Optional[str] = None,
     ) -> None:
         self.ipsw = ipsw
         self.device = device
@@ -33,23 +39,38 @@ class BaseRestore:
 
         self.logger.debug("scanning BuildManifest.plist for the correct BuildIdentity")
 
-        variant = {
-            Behavior.Update: RESTORE_VARIANT_UPGRADE_INSTALL,
-            Behavior.Erase: RESTORE_VARIANT_ERASE_INSTALL,
-        }[behavior]
         hardware_model = self.device.get_hardware_model_value()
 
-        try:
-            self.build_identity = self.ipsw.build_manifest.get_build_identity(
-                hardware_model, restore_behavior=behavior.value, variant=variant
-            )
-        except NoSuchBuildIdentityError:
-            if behavior == Behavior.Update:
-                self.build_identity = self.ipsw.build_manifest.get_build_identity(
-                    hardware_model, restore_behavior=behavior.value
+        if variant is not None:
+            # matched whole: the default substring match below picks the first "... Erase Install (IPSW)" identity,
+            # e.g. the customer one instead of "Research Darwin Cloud Customer Erase Install (IPSW)"
+            build_identity = self._get_build_identity_with_exact_variant(hardware_model, variant)
+            if build_identity is None:
+                available = sorted({
+                    str(bi.variant)
+                    for bi in self.ipsw.build_manifest.build_identities
+                    if bi.device_class == hardware_model
+                })
+                raise NoSuchBuildIdentityError(
+                    f"no BuildIdentity with variant {variant!r} for {hardware_model}, available: {available}"
                 )
-            else:
-                raise
+            self.build_identity = build_identity
+        else:
+            default_variant = {
+                Behavior.Update: RESTORE_VARIANT_UPGRADE_INSTALL,
+                Behavior.Erase: RESTORE_VARIANT_ERASE_INSTALL,
+            }[behavior]
+            try:
+                self.build_identity = self.ipsw.build_manifest.get_build_identity(
+                    hardware_model, restore_behavior=behavior.value, variant=default_variant
+                )
+            except NoSuchBuildIdentityError:
+                if behavior == Behavior.Update:
+                    self.build_identity = self.ipsw.build_manifest.get_build_identity(
+                        hardware_model, restore_behavior=behavior.value
+                    )
+                else:
+                    raise
 
         self.macos_variant = None
         try:
@@ -60,13 +81,27 @@ class BaseRestore:
         except NoSuchBuildIdentityError:
             pass
 
-        build_info = cast(dict[str, Any], self.build_identity).get("Info")
+        build_info = self.build_identity.get("Info")
         if build_info is None:
             raise PyMobileDevice3Exception('The build identity has no "Info" element.')
 
         device_class = build_info.get("DeviceClass")
         if device_class is None:
             raise PyMobileDevice3Exception('The build identity has no "DeviceClass" element.')
+
+        # iOS RecoveryOS: the build identity may name a separate one (Info.RecoveryVariant) for the
+        # recovery OS that gets installed next to the main OS (a missing one fails the TSS fetch)
+        self.recovery_variant: Optional[BuildIdentity] = None
+        recovery_variant = build_info.get("RecoveryVariant")
+        if self.macos_variant is None and recovery_variant is not None:
+            self.recovery_variant = self._get_build_identity_with_exact_variant(hardware_model, recovery_variant)
+
+    def _get_build_identity_with_exact_variant(self, hardware_model: str, variant: str) -> Optional[BuildIdentity]:
+        """BuildManifest.get_build_identity() matches the variant as a substring; this one requires it whole."""
+        for build_identity in self.ipsw.build_manifest.build_identities:
+            if build_identity.device_class == hardware_model and build_identity.variant == variant:
+                return build_identity
+        return None
 
     async def ensure_image4_supported(self) -> None:
         if not await self.device.get_is_image4_supported():
@@ -89,23 +124,34 @@ class BaseRestore:
         *,
         tss: TSSResponse,
         path: Optional[str] = None,
+        build_identity: Optional[BuildIdentity] = None,
     ) -> bytes:
+        if build_identity is None:
+            build_identity = self.build_identity
         return stitch_component(
             component_name,
-            cast(Any, self.build_identity).get_component(component_name, tss=tss, data=data, path=path).data,
+            build_identity.get_component(component_name, tss=tss, data=data, path=path).data,
             tss,
-            self.build_identity,
+            build_identity,
             await self.device.get_ap_parameters(),
         )
 
     def populate_tss_request_from_manifest(
-        self, parameters: dict[str, Any], additional_keys: Optional[list[str]] = None
+        self,
+        parameters: dict[str, Any],
+        additional_keys: Optional[list[str]] = None,
+        build_identity: Optional[BuildIdentity] = None,
     ) -> None:
         """equivalent to idevicerestore:tss_parameters_add_from_manifest"""
+        if build_identity is None:
+            build_identity = self.build_identity
         key_list = ["ApBoardID", "ApChipID"]
         if additional_keys is None:
             key_list += [
+                *AP_MANIFEST_PROPERTIES,
                 "UniqueBuildID",
+                # cloudOS: selects the DeviceTree environment overlay iBoot applies (0x06 = trusted darwinOS)
+                "Ap,OSEnvironment",
                 "Ap,OSLongVersion",
                 "Ap,OSReleaseType",
                 "Ap,ProductType",
@@ -152,13 +198,15 @@ class BaseRestore:
                 "Timer,SecurityDomain,2",
                 "Manifest",
                 "NeRDEpoch",
+                # set by the RecoveryOS identity; TSS refuses its ticket without it
+                "AllowNeRDBoot",
             ]
         else:
             key_list += additional_keys
 
         for k in key_list:
             try:
-                v = cast(dict[str, Any], self.build_identity)[k]
+                v = build_identity[k]
                 if isinstance(v, str) and v.startswith("0x"):
                     v = int(v, 16)
                 parameters[k] = v
@@ -167,7 +215,7 @@ class BaseRestore:
 
         if additional_keys is None:
             # special treat for RequiresUIDMode
-            info = cast(dict[str, Any], self.build_identity).get("Info")
+            info = build_identity.get("Info")
             if info is None:
                 return
             requires_uid_mode = info.get("RequiresUIDMode")

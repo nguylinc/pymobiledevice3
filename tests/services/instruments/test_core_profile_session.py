@@ -1,3 +1,5 @@
+import io
+import logging
 import struct
 import uuid
 from typing import Any, cast
@@ -57,6 +59,44 @@ async def test_stackshot_times_out_without_stackshot_data() -> None:
 
     with pytest.raises(ExtractingStackshotError, match="Timed out waiting for the device to send a stackshot"):
         await tap.get_stackshot(timeout=0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_cache", [False, True])
+async def test_stackshot_names_images_with_each_tasks_shared_cache(monkeypatch, system_cache: bool) -> None:
+    # iOS 17.1 stackshots have no system-wide shared cache entry, only per-task ones (or none).
+    shot: dict[str, Any] = {
+        "task_snapshots": {
+            1: {
+                "shared_cache_dyld_load_info": {"imageUUID": "TASK-CACHE"},
+                "dyld_load_info": [{"imageUUID": "IN-TASK-CACHE"}],
+            },
+            2: {"dyld_load_info": [{"imageUUID": "IN-SYSTEM-CACHE"}]},
+        }
+    }
+    if system_cache:
+        shot["shared_cache_dyld_load_info"] = {"imageUUID": "SYSTEM-CACHE"}
+    maps = {
+        "TASK-CACHE": {"IN-TASK-CACHE": "/usr/lib/task.dylib"},
+        "SYSTEM-CACHE": {"IN-SYSTEM-CACHE": "/usr/lib/system.dylib"},
+    }
+    monkeypatch.setattr(core_profile_session_tap, "get_dsc_map", maps.get)
+    monkeypatch.setattr(CoreProfileSessionTap, "parse_stackshot", staticmethod(lambda data: shot))
+
+    tap = CoreProfileSessionTap(cast(DtxServiceProvider, None), {})
+
+    async def next_message() -> bytes:
+        return core_profile_session_tap.STACKSHOT_HEADER
+
+    monkeypatch.setattr(tap, "_next_message", next_message)
+    data = await tap.get_stackshot(timeout=1)
+
+    assert data["task_snapshots"][1]["dyld_load_info"][0]["imagePath"] == "/usr/lib/task.dylib"
+    system_image = data["task_snapshots"][2]["dyld_load_info"][0]
+    if system_cache:
+        assert system_image["imagePath"] == "/usr/lib/system.dylib"
+    else:
+        assert "imagePath" not in system_image
 
 
 def test_tap_samples_callstacks_only_when_asked() -> None:
@@ -216,3 +256,30 @@ def test_thread_queue_and_group_names_cut_mid_character_decode() -> None:
     expected = "中" * 10 + "�"
     assert [item["data"]["obj"] for item in items[:2]] == [expected, expected]
     assert items[2]["data"]["obj"][0]["obj"]["tgs_name"] == "中" * 5 + "�"
+
+
+@pytest.mark.asyncio
+async def test_dump_writes_only_trace_data_and_reports_progress_on_the_log(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    messages = [b"bplist00", b"trace-1", b"trace-22"]
+
+    async def next_message() -> bytes:
+        if not messages:
+            raise EOFError
+        return messages.pop(0)
+
+    tap = CoreProfileSessionTap(cast(DtxServiceProvider, None), {})
+    tap._next_message = next_message  # type: ignore[method-assign]
+    out = io.BytesIO()
+
+    with caplog.at_level(logging.INFO, logger=core_profile_session_tap.__name__), pytest.raises(EOFError):
+        await tap.dump(out)
+
+    assert out.getvalue() == b"trace-1trace-22"
+    # Progress is a diagnostic: it must never reach stdout.
+    assert capsys.readouterr().out == ""
+    assert [record.getMessage() for record in caplog.records] == [
+        "Receiving trace data (7B)",
+        "Receiving trace data (8B)",
+    ]

@@ -13,11 +13,11 @@ threads at all — that relaying spawns none.
 """
 
 import asyncio
-import errno
 import socket
+import struct
 import sys
 import threading
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -25,6 +25,7 @@ import pytest
 
 from pymobiledevice3.exceptions import (
     ConnectionFailedToUsbmuxdError,
+    ConnectionTerminatedError,
     DeviceNotFoundError,
     InvalidServiceError,
     NoDeviceConnectedError,
@@ -37,6 +38,7 @@ pytest.importorskip("pmd_pytcp")
 
 from pmd_pytcp.stack import sysctl
 
+from pymobiledevice3.lockdown import RECONNECT_RETRY_INTERVAL_SECONDS
 from pymobiledevice3.remote import userspace_tunnel
 from pymobiledevice3.remote.userspace_tunnel import UserspaceDialPlane, UserspaceTun
 from pymobiledevice3.service_connection import close_stream_writer
@@ -332,6 +334,71 @@ async def test_transport_watcher_tears_down_on_transport_death():
     assert tunnel._exit_stack is None  # aclose() ran
 
 
+class _ParkedTransportClient:
+    """Mirrors RemotePairingTcpTunnel.wait_closed(): it awaits the transport read task and
+    suppresses that task's CancelledError — which also swallows a cancellation aimed at the
+    awaiting task itself."""
+
+    def __init__(self) -> None:
+        self.read_task = asyncio.create_task(asyncio.Event().wait())
+
+    async def wait_closed(self) -> None:
+        with suppress(asyncio.CancelledError):
+            await self.read_task
+
+
+def test_transport_watcher_quiet_when_asyncio_run_shuts_down(caplog: pytest.LogCaptureFixture) -> None:
+    # An embedder returns normally from asyncio.run(main()) with the tunnel still open: the
+    # loop teardown cancels every leftover task, including the watcher and the transport read
+    # task. That is an orderly shutdown, not a device disconnect — the watcher must neither
+    # log the disconnection warning nor skip releasing the tunnel's resources.
+    released = []
+    tunnel = userspace_tunnel.UserspaceRsdTunnel()
+
+    async def main() -> None:
+        async def release() -> None:
+            released.append(True)
+
+        tunnel._exit_stack = AsyncExitStack()
+        tunnel._exit_stack.push_async_callback(release)
+        tunnel._transport_watcher = asyncio.create_task(
+            tunnel._watch_transport_closed(cast(Any, _ParkedTransportClient()))
+        )
+        await asyncio.sleep(0.01)  # watcher parked in wait_closed()
+
+    with caplog.at_level("WARNING", logger=userspace_tunnel.logger.name):
+        asyncio.run(main())
+    assert "transport closed" not in caplog.text
+    assert released
+    assert tunnel._exit_stack is None
+
+
+async def test_transport_watcher_quiet_on_explicit_aclose(caplog: pytest.LogCaptureFixture) -> None:
+    tunnel = userspace_tunnel.UserspaceRsdTunnel()
+    tunnel._exit_stack = AsyncExitStack()
+    client = _ParkedTransportClient()
+    tunnel._transport_watcher = asyncio.create_task(tunnel._watch_transport_closed(cast(Any, client)))
+    await asyncio.sleep(0.01)
+    with caplog.at_level("WARNING", logger=userspace_tunnel.logger.name):
+        await asyncio.wait_for(tunnel.aclose(), timeout=5)
+        await asyncio.sleep(0.01)
+    assert "transport closed" not in caplog.text
+    client.read_task.cancel()
+
+
+async def test_transport_watcher_warns_on_unexpected_transport_loss(caplog: pytest.LogCaptureFixture) -> None:
+    tunnel = userspace_tunnel.UserspaceRsdTunnel()
+    tunnel._exit_stack = AsyncExitStack()
+    client = _ParkedTransportClient()
+    watcher = asyncio.create_task(tunnel._watch_transport_closed(cast(Any, client)))
+    await asyncio.sleep(0.01)
+    with caplog.at_level("WARNING", logger=userspace_tunnel.logger.name):
+        client.read_task.cancel()  # the transport read task ends on its own (cable pulled)
+        await asyncio.wait_for(watcher, timeout=5)
+    assert "transport closed" in caplog.text
+    assert tunnel._exit_stack is None
+
+
 async def test_teardown_waits_for_closed_connections_to_emit_their_fin():
     # close() only queues the FIN, and the stack stops right after the dial plane exits: teardown
     # must hold on until the stack has sent it, or the device keeps the connection open.
@@ -524,6 +591,265 @@ async def test_remotepairing_asks_for_the_device_it_handshook_with(mock_tunnel_p
     assert lockdown is None
 
 
+# --- explicit RemotePairing (--remotepairing) device selection ----------------
+
+
+class _FakeRemotePairing:
+    """A connected RemotePairingTunnelService stand-in: only its identity and close() matter here."""
+
+    def __init__(self, remote_identifier: str) -> None:
+        self.remote_identifier = remote_identifier
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def remotepairing_lookup(monkeypatch):
+    """Fake the pair records on disk and the bonjour lookup; expose what was asked for."""
+
+    class State:
+        def __init__(self) -> None:
+            self.records: list[str] = []
+            self.found: list[_FakeRemotePairing] = []
+            self.stale: set[str] = set()  # records written before altIRK was recorded
+            self.quiet_lookups = 0  # lookups that hear nothing before the device answers
+            self.asked: list[Any] = []
+            self.first_address_only: list[bool] = []
+
+    state = State()
+
+    def get_local_pairing_record(filename, folder):
+        identifier = filename.split("remote_", 1)[1]
+        if identifier not in state.records:
+            return None
+        return {} if identifier in state.stale else {userspace_tunnel.tunnel_service.PEER_ALT_IRK_KEY: b"\x00" * 16}
+
+    async def get_remote_pairing_tunnel_services(bonjour_timeout=None, udid=None, first_address_only=False, **kwargs):
+        state.asked.append((udid, bonjour_timeout))
+        state.first_address_only.append(first_address_only)
+        if len(state.asked) <= state.quiet_lookups:
+            return []
+        return [service for service in state.found if udid is None or service.remote_identifier == udid]
+
+    monkeypatch.setattr(userspace_tunnel, "iter_remote_paired_identifiers", lambda: iter(state.records))
+    monkeypatch.setattr(userspace_tunnel, "get_local_pairing_record", get_local_pairing_record)
+    monkeypatch.setattr(userspace_tunnel, "get_home_folder", lambda: None)
+    monkeypatch.setattr(
+        userspace_tunnel.tunnel_service, "get_remote_pairing_tunnel_services", get_remote_pairing_tunnel_services
+    )
+    return state
+
+
+BONJOUR_WINDOW = userspace_tunnel.REMOTEPAIRING_BONJOUR_TIMEOUT
+
+
+async def test_explicit_remotepairing_asks_bonjour_for_the_named_record_only(remotepairing_lookup):
+    remotepairing_lookup.records = ["PAIRING-ID", "OTHER"]
+    remotepairing_lookup.found = [_FakeRemotePairing("PAIRING-ID"), _FakeRemotePairing("OTHER")]
+
+    provider = await userspace_tunnel._create_remotepairing_tunnel_provider("PAIRING-ID")
+
+    assert remotepairing_lookup.asked == [("PAIRING-ID", BONJOUR_WINDOW)]
+    assert provider.service.remote_identifier == "PAIRING-ID"
+
+
+async def test_explicit_remotepairing_names_a_record_stored_under_a_udid_too(remotepairing_lookup):
+    # A record paired over USB is stored under the device UDID; --udid <UDID> names it.
+    remotepairing_lookup.records = ["00008110-001E4D8E017B801E"]
+    remotepairing_lookup.found = [_FakeRemotePairing("00008110-001E4D8E017B801E")]
+
+    provider = await userspace_tunnel._create_remotepairing_tunnel_provider("00008110-001E4D8E017B801E")
+
+    assert provider.service.remote_identifier == "00008110-001E4D8E017B801E"
+
+
+async def test_explicit_remotepairing_refuses_an_unknown_identifier_without_browsing(remotepairing_lookup):
+    remotepairing_lookup.records = ["PAIRING-ID", "OTHER"]
+
+    with pytest.raises(UserspaceTunnelUnavailableError, match="OTHER, PAIRING-ID"):
+        await userspace_tunnel._create_remotepairing_tunnel_provider("UNKNOWN")
+    assert remotepairing_lookup.asked == []
+
+
+async def test_explicit_remotepairing_without_a_serial_uses_the_only_pair_record(remotepairing_lookup):
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_lookup.found = [_FakeRemotePairing("PAIRING-ID")]
+
+    provider = await userspace_tunnel._create_remotepairing_tunnel_provider(None)
+
+    assert remotepairing_lookup.asked == [("PAIRING-ID", BONJOUR_WINDOW)]
+    assert provider.service.remote_identifier == "PAIRING-ID"
+
+
+async def test_explicit_remotepairing_without_a_serial_and_several_records_fails_before_browsing(remotepairing_lookup):
+    # Only a named device is ever contacted, so several records need --udid up front.
+    remotepairing_lookup.records = ["A", "B"]
+
+    with pytest.raises(UserspaceTunnelUnavailableError, match=r"--udid.*A, B"):
+        await userspace_tunnel._create_remotepairing_tunnel_provider(None)
+    assert remotepairing_lookup.asked == []
+
+
+async def test_explicit_remotepairing_without_any_record_says_to_pair(remotepairing_lookup):
+    with pytest.raises(UserspaceTunnelUnavailableError, match="remote pair"):
+        await userspace_tunnel._create_remotepairing_tunnel_provider(None)
+    assert remotepairing_lookup.asked == []
+
+
+async def test_explicit_remotepairing_connects_one_address_only(remotepairing_lookup):
+    # A device advertising several addresses is dialled until one connects, not at each of them.
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_lookup.found = [_FakeRemotePairing("PAIRING-ID")]
+
+    await userspace_tunnel._create_remotepairing_tunnel_provider(None)
+
+    assert remotepairing_lookup.first_address_only == [True]
+
+
+async def test_explicit_remotepairing_refuses_a_record_without_alt_irk_before_browsing(remotepairing_lookup):
+    # Its bonjour answers could never be matched, so "did not answer" would be the wrong diagnosis.
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_lookup.stale = {"PAIRING-ID"}
+
+    with pytest.raises(UserspaceTunnelUnavailableError, match="altIRK"):
+        await userspace_tunnel._create_remotepairing_tunnel_provider("PAIRING-ID")
+    assert remotepairing_lookup.asked == []
+
+
+async def test_remotepairing_wait_browses_until_the_device_answers(remotepairing_lookup):
+    # The --reconnect wait: keep browsing, then release the connection the check made.
+    device = _FakeRemotePairing("PAIRING-ID")
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_lookup.found = [device]
+    remotepairing_lookup.quiet_lookups = 2
+
+    assert await userspace_tunnel.wait_for_remotepairing_device(None) == "PAIRING-ID"
+    assert len(remotepairing_lookup.asked) == 3
+    assert device.closed
+
+
+async def test_remotepairing_wait_with_an_unknown_record_fails_at_once(remotepairing_lookup):
+    remotepairing_lookup.records = ["PAIRING-ID"]
+
+    with pytest.raises(UserspaceTunnelUnavailableError, match="PAIRING-ID"):
+        await userspace_tunnel.wait_for_remotepairing_device("UNKNOWN")
+    assert remotepairing_lookup.asked == []
+
+
+async def test_explicit_remotepairing_with_no_answer_is_a_reconnectable_miss(remotepairing_lookup):
+    # --reconnect keeps waiting on DeviceNotFoundError (test_device_not_found_is_a_reconnectable_failure),
+    # so a device that is asleep, or missed one browse window, must raise it and name the record.
+    remotepairing_lookup.records = ["PAIRING-ID"]
+
+    with pytest.raises(DeviceNotFoundError, match="did not answer") as exc_info:
+        await userspace_tunnel._create_remotepairing_tunnel_provider("PAIRING-ID")
+    assert exc_info.value.udid == "PAIRING-ID"
+
+
+@pytest.fixture
+def remotepairing_dial(monkeypatch):
+    """Fake connecting to a RemotePairing device at an address; record each address dialled."""
+
+    class State:
+        def __init__(self) -> None:
+            self.dialled: list[tuple[str, str, int]] = []
+            self.refusals = 0  # connections that fail before the device answers
+            self.error: BaseException = ConnectionRefusedError()
+
+    state = State()
+
+    async def connect(remote_identifier, hostname, port, autopair=True, connect_timeout=None):
+        state.dialled.append((remote_identifier, hostname, port))
+        if state.refusals:
+            state.refusals -= 1
+            raise state.error
+        return _FakeRemotePairing(remote_identifier)
+
+    monkeypatch.setattr(
+        userspace_tunnel.tunnel_service, "create_core_device_tunnel_service_using_remotepairing", connect
+    )
+    return state
+
+
+async def test_explicit_remotepairing_at_an_address_connects_there_without_browsing(
+    remotepairing_lookup, remotepairing_dial
+):
+    # The altIRK only matches bonjour answers, so a record without it is fine at a known address.
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_lookup.stale = {"PAIRING-ID"}
+
+    provider = await userspace_tunnel._create_remotepairing_tunnel_provider(None, ("192.0.2.1", 49152))
+
+    assert remotepairing_dial.dialled == [("PAIRING-ID", "192.0.2.1", 49152)]
+    assert remotepairing_lookup.asked == []
+    assert provider.service.remote_identifier == "PAIRING-ID"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(),
+        asyncio.TimeoutError(),
+        ConnectionTerminatedError(),
+        asyncio.IncompleteReadError(b"", 2),
+    ],
+)
+async def test_explicit_remotepairing_at_an_address_that_does_not_answer_is_a_reconnectable_miss(
+    remotepairing_lookup, remotepairing_dial, error
+):
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_dial.refusals = 1
+    remotepairing_dial.error = error
+
+    with pytest.raises(DeviceNotFoundError, match=r"at 192\.0\.2\.1:49152") as exc_info:
+        await userspace_tunnel._create_remotepairing_tunnel_provider("PAIRING-ID", ("192.0.2.1", 49152))
+    assert exc_info.value.udid == "PAIRING-ID"
+
+
+async def test_remotepairing_wait_at_an_address_paces_its_tries(remotepairing_lookup, remotepairing_dial, monkeypatch):
+    # A refused connection fails quickly, so without a pause the wait would spin.
+    remotepairing_lookup.records = ["PAIRING-ID"]
+    remotepairing_dial.refusals = 2
+    pauses: list[float] = []
+
+    async def sleep(delay):
+        pauses.append(delay)
+
+    monkeypatch.setattr(userspace_tunnel.asyncio, "sleep", sleep)
+
+    assert await userspace_tunnel.wait_for_remotepairing_device(None, ("192.0.2.1", 49152)) == "PAIRING-ID"
+    assert len(remotepairing_dial.dialled) == 3
+    assert pauses == [RECONNECT_RETRY_INTERVAL_SECONDS] * 2
+
+
+async def test_explicit_remotepairing_establishes_through_the_named_device_without_usbmux(
+    remotepairing_lookup, mock_tunnel_provider, monkeypatch
+):
+    class TunnelStartError(Exception):
+        pass
+
+    class Device(_FakeRemotePairing):
+        def start_tcp_tunnel(self) -> Any:
+            raise TunnelStartError
+
+    device = Device("PAIRING-ID")
+    remotepairing_lookup.records = ["PAIRING-ID", "OTHER"]
+    remotepairing_lookup.found = [device, _FakeRemotePairing("OTHER")]
+    monkeypatch.setattr(userspace_tunnel, "_active_tunnel", None)
+    tunnel = userspace_tunnel.UserspaceRsdTunnel(serial="PAIRING-ID", remotepairing=True)
+
+    # the tunnel is started on the named device, which is closed when that fails
+    with pytest.raises(TunnelStartError):
+        await tunnel.aopen()
+
+    assert remotepairing_lookup.asked == [("PAIRING-ID", BONJOUR_WINDOW)]
+    assert device.closed
+    assert not userspace_tunnel.tunnel_service.USE_USERSPACE_TUNNEL
+    mock_tunnel_provider.create_using_usbmux.assert_not_called()
+
+
 async def test_remotepairing_prefers_an_explicit_serial(mock_tunnel_provider, monkeypatch):
     """An explicit --udid wins over the handshake, so the caller's choice is never second-guessed."""
 
@@ -550,37 +876,121 @@ async def test_remotepairing_prefers_an_explicit_serial(mock_tunnel_provider, mo
     assert asked == ["EXPLICIT-UDID"]
 
 
-class _FailingPeer:
-    def __init__(self, error: OSError) -> None:
-        self.error = error
+async def test_a_burst_from_the_device_reaches_the_stack_whole():
+    # Without root, Linux caps the socketpair buffers at net.core.rmem_max (~416 KiB): a burst
+    # sent through them lost every packet past that. A 4 KiB buffer stands in for the cap here.
+    from pmd_pytcp import stack
 
-    def send(self, data: bytes) -> int:
-        raise self.error
-
-
-@pytest.mark.parametrize("error", [BlockingIOError(errno.EAGAIN, "full"), OSError(errno.ENOBUFS, "full")])
-def test_write_drops_silently_when_the_buffer_is_full(error: OSError, caplog: pytest.LogCaptureFixture) -> None:
     tun = UserspaceTun()
-    real_peer, tun._peer = tun._peer, cast(Any, _FailingPeer(error))
+    for s in (tun._peer, tun._pend):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    tun.addr = "fd57:6e64:6572:7761::1"
     try:
-        tun.write(b"\x60" + b"\x00" * 39)
+        await tun.up()
+        assert tun._ifidx is not None
+        link = stack.link.interface(tun._ifidx)
+        before = link.stats.rx_packets
+        for i in range(64):
+            tun.write(userspace_tunnel.LOOPBACK_HEADER + b"\x60" + bytes([i]) * 999)
+        assert link.stats.rx_packets - before == 64
     finally:
-        real_peer.close()
-        tun._pend.close()
-    assert not caplog.records
+        await tun.close()
 
 
-def test_write_warns_once_about_a_packet_the_stack_never_gets(caplog: pytest.LogCaptureFixture) -> None:
-    # EMSGSIZE fails again on every retransmission, so the connection stalls for good (#2068).
-    error = OSError(errno.EMSGSIZE, "Message too long")
+async def test_write_after_close_is_ignored():
     tun = UserspaceTun()
-    real_peer, tun._peer = tun._peer, cast(Any, _FailingPeer(error))
+    tun.addr = "fd57:6e64:6572:7761::1"
+    await tun.up()
+    await tun.close()
+    tun.write(userspace_tunnel.LOOPBACK_HEADER + b"\x60" + b"\x00" * 39)
+
+
+# --- device-silence nudge -----------------------------------------------------------------
+
+_HOST_ADDR = "fd57:6e64:6572:7761::2"
+
+
+def _tun_with_nudge(monkeypatch: pytest.MonkeyPatch) -> UserspaceTun:
+    monkeypatch.setattr(userspace_tunnel, "NUDGE_DELAY", 0.02)
+    tun = UserspaceTun()
+    tun._pend.setblocking(False)
+    tun._nudge_frame = userspace_tunnel._ETH_HDR_TO_PEER + userspace_tunnel._icmp6_echo_request(_HOST_ADDR, DEVICE_ADDR)
+    return tun
+
+
+def _stack_sends(tun: UserspaceTun, ipv6: bytes) -> None:
+    tun._pend.send(userspace_tunnel._ETH_HDR_TO_PEER + ipv6)
+
+
+def _pending_egress(tun: UserspaceTun) -> list[bytes]:
+    frames: list[bytes] = []
+    while True:
+        try:
+            frames.append(tun._peer.recv(65535))
+        except BlockingIOError:
+            return frames
+
+
+def test_icmp6_echo_request_is_valid() -> None:
+    packet = userspace_tunnel._icmp6_echo_request(_HOST_ADDR, DEVICE_ADDR)
+    assert packet[0] >> 4 == 6
+    assert packet[6] == 58  # next header: ICMPv6
+    assert struct.unpack("!H", packet[4:6])[0] == len(packet) - 40
+    body = packet[40:]
+    assert body[0] == 128  # echo request
+    data = packet[8:40] + struct.pack("!IxxxB", len(body), 58) + body
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    assert total == 0xFFFF
+
+
+async def test_a_silent_device_is_nudged_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    tun = _tun_with_nudge(monkeypatch)
     try:
-        for _ in range(3):
-            tun.write(b"\x60" + b"\x00" * 1499)
+        _stack_sends(tun, b"\x60" + b"\x01" * 59)
+        assert await tun.async_read_batch() == [b"\x60" + b"\x01" * 59]
+        await asyncio.sleep(0.1)
+        nudge = tun._nudge_frame
+        assert nudge is not None
+        assert await asyncio.wait_for(tun.async_read_batch(), 1) == [nudge[14:]]
+        # The nudge's own batch does not re-arm the watchdog: an unanswered nudge is sent once.
+        await asyncio.sleep(0.1)
+        assert _pending_egress(tun) == []
     finally:
-        real_peer.close()
-        tun._pend.close()
-    assert [r.getMessage() for r in caplog.records] == [
-        f"userspace tunnel dropped a 1500-byte packet from the device: {error}"
-    ]
+        await tun.close()
+
+
+async def test_a_device_that_answers_is_not_nudged(monkeypatch: pytest.MonkeyPatch) -> None:
+    tun = _tun_with_nudge(monkeypatch)
+    try:
+        _stack_sends(tun, b"\x60" + b"\x01" * 59)
+        await tun.async_read_batch()
+        tun.write(b"\x60" + b"\x02" * 59)  # the device's reply
+        await asyncio.sleep(0.1)
+        assert _pending_egress(tun) == []
+    finally:
+        await tun.close()
+
+
+async def test_no_nudge_while_the_host_keeps_sending(monkeypatch: pytest.MonkeyPatch) -> None:
+    tun = _tun_with_nudge(monkeypatch)
+    try:
+        for i in range(10):
+            _stack_sends(tun, b"\x60" + bytes([i]) * 59)
+            assert await tun.async_read_batch() == [b"\x60" + bytes([i]) * 59]
+            tun.write(b"\x60" + b"\x02" * 59)
+            await asyncio.sleep(0.01)
+        assert _pending_egress(tun) == []
+    finally:
+        await tun.close()
+
+
+async def test_close_cancels_the_nudge(monkeypatch: pytest.MonkeyPatch) -> None:
+    tun = _tun_with_nudge(monkeypatch)
+    _stack_sends(tun, b"\x60" + b"\x01" * 59)
+    await tun.async_read_batch()
+    assert tun._nudge_timer is not None
+    await tun.close()
+    assert tun._nudge_timer is None

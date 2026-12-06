@@ -35,37 +35,36 @@ classifiers = [
 ]
 dynamic = ["version"]
 dependencies = [
+    "apple-symbols[remote]>=0.0.5",
     "asn1",
     "IPython",
     "bpylist2>=4.0.1",
     "pygments",
     "daemonize",
     "pykdebugparser>=1.10.0",
-    "pyusb>=1.2.1",
     "rich>=13.0.0",
-    "ansilogs>=1.1.0",
+    "ansilogs>=1.2.0",
     "requests",
     "packaging",
     "typing_extensions>=4.1.0",
     "pygnuutils>=0.0.7",
     "cryptography>=43.0.0",
-    "pycrashreport>=2.0.0",
+    "pycrashreport>=2.10.0",
     "fastapi>=0.93.0",
     "uvicorn>=0.15.0",
     "wsproto",
     "Pillow",
     "questionary>=2.0.0",
-    "ipsw_parser>=1.8.4",
+    "ipsw_parser>=1.9.2",
     "ifaddr",
     "hyperframe",
-    "srptools",
     "qh3>=1.0.0,<2",
     "developer_disk_image>=0.3.0",
-    "opack2>=0.1.0",
+    "opack2>=0.2.0",
     "psutil",
     "pytun-pmd3>=3.0.3",
     "prompt_toolkit",
-    "sslpsk-pmd3>=1.0.3; python_version < '3.13'",
+    "sslpsk-pmd3>=1.2.2; python_version < '3.13'",
     "python-pcapng>=2.1.1",
     "pyimg4>=0.8.8",
     "pyiosbackup>=0.2.4",
@@ -105,7 +104,7 @@ dependencies = [
     # and the runtime 'log.enabled' hot-path gate). userspace_tunnel.py sets these knobs
     # unconditionally — no capability probing — so the floor IS the compatibility contract.
     # (0.1.0 introduced the pure-asyncio stack the module is written against.)
-    "pmd-pytcp>=0.3.8; python_version >= '3.9'",
+    "pmd-pytcp>=0.3.9; python_version >= '3.9'",
     # pmd-pytcp's address types, which userspace_tunnel.py imports directly. pmd-pytcp pins the
     # version it was built against.
     "pmd-net-addr",
@@ -124,6 +123,7 @@ docs = [
     "mkdocs-material>=9.5; python_version >= '3.10'",
     "mkdocstrings[python]>=0.26; python_version >= '3.10'",
     "mkdocs-llmstxt>=0.5; python_version >= '3.10'",
+    "mike>=2.1; python_version >= '3.10'",
 ]
 full = ["pymobiledevice3[test,docs]"]
 

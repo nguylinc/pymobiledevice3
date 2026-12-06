@@ -5,22 +5,31 @@ import re
 import time
 from collections.abc import AsyncGenerator, Iterable
 from json import JSONDecodeError
+from pathlib import Path
 from types import TracebackType
 from typing import Annotated, Callable, ClassVar, Optional, Union
 
-from pycrashreport.crash_report import CrashReportBase, get_crash_report_from_buf
+from apple_symbols import KernelSymbols
+from pycrashreport.crash_report import (
+    CrashReportBase,
+    StackshotReportBase,
+    get_crash_report_from_buf,
+    render_processes,
+)
+from rich.console import Console
 
 from pymobiledevice3.exceptions import (
+    AfcDeleteError,
     AfcException,
     AfcFileNotFoundError,
     NotificationTimeoutError,
     ProtocolError,
     SysdiagnoseTimeoutError,
 )
-from pymobiledevice3.interactive_shell import Arg, shell_command
+from pymobiledevice3.interactive_shell import Arg, local_path_completer, shell_command
 from pymobiledevice3.lockdown import LockdownClient
 from pymobiledevice3.lockdown_service_provider import LockdownServiceProvider
-from pymobiledevice3.services.afc import AfcService, AfcShell, RemotePath
+from pymobiledevice3.services.afc import AfcError, AfcService, AfcShell, RemotePath
 from pymobiledevice3.services.lockdown_service import LockdownService
 from pymobiledevice3.services.notification_proxy import NotificationProxyService
 from pymobiledevice3.services.os_trace import OsTraceService
@@ -32,6 +41,59 @@ SYSDIAGNOSE_IN_PROGRESS_MAX_TTL_SECS = 600
 
 # on iOS17, we need to wait for a moment before trying to fetch the sysdiagnose archive
 IOS17_SYSDIAGNOSE_DELAY = 3
+
+
+def load_kernel_symbols(kernelcache: Optional[Path], kernel_signatures: Optional[Path]) -> Optional[KernelSymbols]:
+    """
+    Load what names the kernel frames of a panic or a stackshot report.
+
+    :param kernelcache: Kernelcache of the firmware the device ran, as found in its IPSW.
+    :param kernel_signatures: Directory of `ipsw` kernel symbolication signatures, for a kernelcache
+        which holds no symbols. Requires the `ipsw` tool.
+    :raises ValueError: for signatures given without a kernelcache, or symbols which cannot be read.
+    """
+    if kernel_signatures is not None and kernelcache is None:
+        raise ValueError("--kernel-signatures requires --kernelcache")
+    if kernelcache is None:
+        return None
+    try:
+        return KernelSymbols.load(kernelcache, kernel_signatures)
+    except OSError as e:
+        raise ValueError(f"Reading the kernel symbols of {kernelcache} failed: {e}") from e
+
+
+def print_crash_report(
+    report: CrashReportBase,
+    kernel_symbols: Optional[KernelSymbols] = None,
+    processes: Iterable[str] = (),
+    all_processes: bool = False,
+    running: bool = False,
+    symbol_server: Optional[str] = None,
+) -> None:
+    """
+    Print a crash report the way the `pycrashreport` command does.
+
+    Panic, stackshot and spindump reports hold processes, and a userland crash the threads of one.
+
+    :param kernel_symbols: Names the kernel frames of a panic or a stackshot report.
+    :param processes: Name or pid of the processes of the report to print the call stacks of.
+    :param all_processes: Print the call stacks of every process of the report, or of every thread of a crash.
+    :param running: Print the threads of a panic, a stackshot or a spindump report which were on a CPU.
+    :param symbol_server: URL of a symbolicator server to name frames with, before the symbols of this
+        host. Defaults to the one of `PYCRASHREPORT_SERVER`.
+    :raises ValueError: for processes asked of a report which holds none, or not the ones asked for.
+    :raises SymbolServerError: for a symbol server which cannot be reached.
+    """
+    if symbol_server is not None:
+        report.symbol_server = symbol_server
+    if kernel_symbols is not None and isinstance(report, StackshotReportBase):
+        report.kernel_symbols = kernel_symbols
+    selected = render_processes(report, processes, all_processes, running)
+    # printed as a renderable, so colors follow the terminal: none when the output is piped
+    console = Console(highlight=False)
+    console.print(report, soft_wrap=True)
+    if selected is not None:
+        console.print(selected, soft_wrap=True)
 
 
 class CrashReportsManager:
@@ -92,30 +154,74 @@ class CrashReportsManager:
         """Close the underlying AFC connection."""
         await self.afc.aclose()
 
-    async def clear(self, path: str = "/") -> None:
+    async def clear(self, path: str = "/", match: Optional[str] = None) -> None:
         """
-        Delete all crash reports under a path.
+        Delete crash reports under a path.
 
-        Lists the immediate children of ``path`` and removes each recursively. A
-        ``com.apple.appstored`` entry that the device may recreate immediately after deletion is
-        tolerated; any other item that could not be deleted is treated as an error.
+        Without ``match``, lists the immediate children of ``path`` and removes each recursively.
+        With ``match``, removes exactly the files `pull` would copy for the same regex (see
+        `AfcService.rm`), without copying them; directories are kept.
+
+        Some items cannot be deleted, and these are tolerated:
+        - a ``com.apple.appstored`` entry, which the device may recreate right after it is deleted;
+        - the files of a sysdiagnose that is still running or was interrupted, which the device does not
+          let anyone delete (logged as a warning).
+        An item the device removes while it is being cleared counts as deleted.
 
         :param path: Path under the crash reports directory to clear. Defaults to '/'.
-        :raises AfcException: If any item other than ``com.apple.appstored`` could not be deleted.
+        :param match: Optional regex over entry basenames, applied as `pull` applies it.
+        :raises AfcDeleteError: If any other item could not be deleted; ``failures`` says why for each.
         """
-        undeleted_items: list[str] = []
-        for filename in await self.ls(path, depth=1):
-            undeleted_items.extend(await self.afc.rm(filename, force=True))
+        failures: dict[str, int] = {}
+        if match is not None:
+            failures.update(await self._rm(path, match=re.compile(match)))
+        else:
+            for filename in await self.ls(path, depth=1):
+                failures.update(await self._rm(filename))
 
-        for item in undeleted_items:
-            # special case of file that sometimes created automatically right after delete,
-            # and then we can't delete the folder because it's not empty
-            if item != self.APPSTORED_PATH:
-                # AfcException mis-annotates `status` as str; it accepts AfcError/None at runtime
-                raise AfcException(
-                    f"Could not clear the crash reports under {path!r}; these items were not deleted: {undeleted_items}",
-                    None,
-                )
+        # special case of file that sometimes created automatically right after delete,
+        # and then we can't delete the folder because it's not empty
+        failures.pop(self.APPSTORED_PATH, None)
+        # a directory that keeps an undeletable entry cannot go either; report only the entries themselves
+        failures = {
+            failed: status
+            for failed, status in failures.items()
+            if not any(other.startswith(failed.rstrip("/") + "/") for other in failures)
+        }
+        sysdiagnose_dir = f"/{SYSDIAGNOSE_DIR}/"
+        protected = sorted({
+            failed[len(sysdiagnose_dir) :].split("/", 1)[0]
+            for failed, status in failures.items()
+            if failed.startswith(sysdiagnose_dir) and status == AfcError.PERM_DENIED
+        })
+        others = {
+            failed: status
+            for failed, status in failures.items()
+            if not (failed.startswith(sysdiagnose_dir) and status == AfcError.PERM_DENIED)
+        }
+        if protected:
+            self.logger.warning(
+                f"The device does not allow deleting the files of a sysdiagnose that is still running or was "
+                f"interrupted; kept under /{SYSDIAGNOSE_DIR}: {', '.join(protected)}"
+            )
+        if others:
+            raise AfcDeleteError(
+                f"Could not clear the crash reports under {path!r}: "
+                + ", ".join(f"{failed} ({getattr(status, 'name', status)})" for failed, status in others.items()),
+                others,
+            )
+
+    async def _rm(self, filename: str, match: Optional[re.Pattern[str]] = None) -> dict[str, int]:
+        """What ``filename`` (or the files under it matching ``match``) kept that could not be deleted, and why."""
+        try:
+            await self.afc.rm(filename, match=match)
+        except AfcDeleteError as e:
+            return e.failures
+        except AfcException as e:
+            if e.status != AfcError.OBJECT_NOT_FOUND:
+                raise
+            # listed, then removed by the device before we got to it
+        return {}
 
     async def ls(self, path: str = "/", depth: int = 1) -> list[str]:
         """
@@ -230,8 +336,8 @@ class CrashReportsManager:
         the CrashReports directory and acknowledges with a ``ping`` once done.
         """
         ack = b"ping\x00"
-        service = await self.lockdown.start_lockdown_service(self.crash_mover_service_name)
-        response = await service.recvall(len(ack))
+        async with await self.lockdown.start_lockdown_service(self.crash_mover_service_name) as service:
+            response = await service.recvall(len(ack))
         if response != ack:
             raise ProtocolError(f"The crash report mover sent an unexpected acknowledgement: {response!r}")
 
@@ -397,13 +503,37 @@ class CrashReportsShell(AfcShell):
         self._manager = manager
 
     @shell_command
-    async def _do_parse(self, filename: RemotePath) -> None:
+    async def _do_parse(
+        self,
+        filename: RemotePath,
+        *,
+        kernelcache: Annotated[Optional[str], Arg(completer=local_path_completer)] = None,
+        kernel_signatures: Annotated[Optional[str], Arg(completer=local_path_completer)] = None,
+        process: Annotated[Optional[list[str]], Arg("-p")] = None,
+        all: Annotated[bool, Arg()] = False,  # noqa: A002
+        running: Annotated[bool, Arg("-r")] = False,
+        symbol_server: Optional[str] = None,
+    ) -> None:
         """
         Parse and print a crash report by filename.
 
         :param filename: Path to the crash report file
+        :param kernelcache: Local kernelcache of the firmware the device ran, to name the kernel images of a panic or a stackshot
+        :param kernel_signatures: Local directory of `ipsw` kernel signatures, to name the kernel functions of a panic or a stackshot
+        :param process: Name or pid of a process of a panic, a stackshot or a spindump to print the stacks of (repeatable)
+        :param all: Print the stacks of every process of a panic, a stackshot or a spindump, or of every thread of a crash
+        :param running: Print the threads of a panic, a stackshot or a spindump which were on a CPU
+        :param symbol_server: URL of a symbolicator server to name frames with, instead of the one of PYCRASHREPORT_SERVER
         """
-        print(await self._manager.parse(filename))
+        kernel_symbols = self._load_kernel_symbols(kernelcache, kernel_signatures)
+        print_crash_report(
+            await self._manager.parse(self.relative_path(filename)),
+            kernel_symbols,
+            process or [],
+            all,
+            running,
+            symbol_server,
+        )
 
     @shell_command
     async def _do_parse_latest(
@@ -413,6 +543,12 @@ class CrashReportsShell(AfcShell):
         match: Annotated[Optional[list[str]], Arg("-m")] = None,
         match_insensitive: Annotated[Optional[list[str]], Arg("-mi")] = None,
         count: Annotated[int, Arg("-n")] = 1,
+        kernelcache: Annotated[Optional[str], Arg(completer=local_path_completer)] = None,
+        kernel_signatures: Annotated[Optional[str], Arg(completer=local_path_completer)] = None,
+        process: Annotated[Optional[list[str]], Arg("-p")] = None,
+        all: Annotated[bool, Arg()] = False,  # noqa: A002
+        running: Annotated[bool, Arg("-r")] = False,
+        symbol_server: Optional[str] = None,
     ) -> None:
         """
         Parse latest top-level crash report(s) under a path, ordered by newest first
@@ -421,15 +557,29 @@ class CrashReportsShell(AfcShell):
         :param match: Only reports whose name contains this text (repeatable)
         :param match_insensitive: Same as --match, ignoring case (repeatable)
         :param count: How many reports to parse
+        :param kernelcache: Local kernelcache of the firmware the device ran, to name the kernel images of a panic or a stackshot
+        :param kernel_signatures: Local directory of `ipsw` kernel signatures, to name the kernel functions of a panic or a stackshot
+        :param process: Name or pid of a process of a panic, a stackshot or a spindump to print the stacks of (repeatable)
+        :param all: Print the stacks of every process of a panic, a stackshot or a spindump, or of every thread of a crash
+        :param running: Print the threads of a panic, a stackshot or a spindump which were on a CPU
+        :param symbol_server: URL of a symbolicator server to name frames with, instead of the one of PYCRASHREPORT_SERVER
         """
+        kernel_symbols = self._load_kernel_symbols(kernelcache, kernel_signatures)
         latest_reports = await self._manager.parse_latest(
-            path=path,
+            path=self.relative_path(path),
             match=match or [],
             match_insensitive=match_insensitive or [],
             count=count,
         )
         for report in latest_reports:
-            print(report)
+            print_crash_report(report, kernel_symbols, process or [], all, running, symbol_server)
+
+    @staticmethod
+    def _load_kernel_symbols(kernelcache: Optional[str], kernel_signatures: Optional[str]) -> Optional[KernelSymbols]:
+        return load_kernel_symbols(
+            Path(kernelcache).expanduser() if kernelcache is not None else None,
+            Path(kernel_signatures).expanduser() if kernel_signatures is not None else None,
+        )
 
     @shell_command
     async def _do_clear(self, path: RemotePath = "/") -> None:
@@ -438,4 +588,4 @@ class CrashReportsShell(AfcShell):
 
         :param path: Directory to clear
         """
-        await self._manager.clear(path)
+        await self._manager.clear(self.relative_path(path))

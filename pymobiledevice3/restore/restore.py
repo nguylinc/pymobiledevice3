@@ -22,6 +22,7 @@ from pymobiledevice3.exceptions import (
     NoDeviceConnectedError,
     ProtocolError,
     PyMobileDevice3Exception,
+    RestoreFailedError,
 )
 from pymobiledevice3.progress import BYTES_UNIT, ProgressBar
 from pymobiledevice3.restore.asr import DEFAULT_ASR_SYNC_PORT, ASRClient
@@ -37,7 +38,7 @@ from pymobiledevice3.restore.fdr import FDRClient, fdr_type, start_fdr_task
 from pymobiledevice3.restore.ftab import Ftab
 from pymobiledevice3.restore.mbn import mbn_mav25_stitch, mbn_stitch
 from pymobiledevice3.restore.recovery import Behavior, Recovery
-from pymobiledevice3.restore.restore_options import RestoreOptions
+from pymobiledevice3.restore.restore_options import RestoreOptions, recovery_os_partition_size
 from pymobiledevice3.restore.restored_client import RestoredClient
 from pymobiledevice3.restore.tss import PREFETCHABLE_UPDATERS, TSSRequest, TSSResponse
 from pymobiledevice3.service_connection import ServiceConnection
@@ -135,9 +136,10 @@ class Restore(BaseRestore):
         behavior: Behavior = Behavior.Update,
         ignore_fdr: bool = False,
         enable_tss_batch: bool = False,
+        variant: Optional[str] = None,
     ):
-        super().__init__(ipsw, device, tss, behavior)
-        self.recovery = Recovery(ipsw, device, tss=tss, behavior=behavior)
+        super().__init__(ipsw, device, tss, behavior, variant)
+        self.recovery = Recovery(ipsw, device, tss=tss, behavior=behavior, variant=variant)
         self.bbtss: Optional[TSSResponse] = None
         self._restored: Optional[RestoredClient] = None
         self._restore_finished = False
@@ -220,6 +222,11 @@ class Restore(BaseRestore):
             "RecoveryOSASRImage": self.send_filesystem,
             # Send RecoveryOS RTD
             "RecoveryOSRootTicketData": self.send_recovery_os_root_ticket,
+            # iOS RecoveryOS (served from the build identity named by Info.RecoveryVariant)
+            "RecoveryOSFileAssetImage": self.send_recovery_os_file_asset_image,
+            "RecoveryOSIBootFWFilesImages": self.send_recovery_os_iboot_fw_files_images,
+            "RecoveryOSImage": self.send_recovery_os_image,
+            "RecoveryOSVersionData": self.send_recovery_os_version_data,
             # send RootTicket (== APTicket from the TSS request)
             "RootTicket": self.send_root_ticket,
             "NORData": self.send_nor,
@@ -274,15 +281,13 @@ class Restore(BaseRestore):
 
         await asr.close()
 
-    async def get_build_identity_from_request(self, msg: dict[str, Any]):
+    async def get_build_identity_from_request(self, msg: dict[str, Any]) -> BuildIdentity:
         return await self.get_build_identity(msg["Arguments"].get("IsRecoveryOS", False))
 
     async def send_buildidentity(self, message: dict[str, Any]) -> None:
         self.logger.info("About to send BuildIdentity Dict...")
         service = await self._get_service_for_data_request(message)
-        req: dict[str, Any] = {
-            "BuildIdentityDict": dict(typing.cast(dict[str, Any], await self.get_build_identity_from_request(message)))
-        }
+        req: dict[str, Any] = {"BuildIdentityDict": dict(await self.get_build_identity_from_request(message))}
         arguments = message["Arguments"]
         variant = arguments.get("Variant", "Erase")
         req["Variant"] = variant
@@ -306,7 +311,7 @@ class Restore(BaseRestore):
         """
         if build_identity is None:
             build_identity = self.build_identity
-        build_info = typing.cast(Optional[dict[str, Any]], typing.cast(dict[str, Any], build_identity).get("Info"))
+        build_info = typing.cast(Optional[dict[str, Any]], build_identity.get("Info"))
         if build_info is None:
             raise PyMobileDevice3Exception('The build identity has no "Info" element.')
 
@@ -342,7 +347,7 @@ class Restore(BaseRestore):
         )
         if path in self.ipsw.archive.namelist():
             return self.ipsw.read(path)
-        info = typing.cast(dict[str, Any], build_identity["Info"])
+        info = build_identity["Info"]
         optional = not info.get("VariantSupportsGlobalSigning") or bool(arguments.get("GlobalManifestOptional"))
         if not optional:
             raise PyMobileDevice3Exception(f"The IPSW is missing the global manifest the device requested: {path}")
@@ -393,12 +398,8 @@ class Restore(BaseRestore):
         elif image_name == "__SystemVersion__":
             data = self.ipsw.system_version
         else:
-            data = (
-                typing
-                .cast(Any, await self.get_build_identity_from_request(message))
-                .get_component(component_name, tss=self.recovery.tss)
-                .data
-            )
+            build_identity = await self.get_build_identity_from_request(message)
+            data = build_identity.get_component(component_name, tss=self.recovery.tss).data
 
         if data is None:
             # Missing optional component: restored still expects the end-of-data marker.
@@ -470,7 +471,7 @@ class Restore(BaseRestore):
         self.logger.info("Requesting SHSH blobs...")
         return await request.send_receive()
 
-    async def get_build_identity(self, is_recovery_os: bool):
+    async def get_build_identity(self, is_recovery_os: bool) -> BuildIdentity:
         if is_recovery_os:
             variant = RESTORE_VARIANT_MACOS_RECOVERY_OS
         elif self.build_identity.restore_behavior == Behavior.Erase.value:
@@ -518,6 +519,107 @@ class Restore(BaseRestore):
         self.logger.info("Sending RecoveryOSRootTicket now...")
         await service.send_plist(req)
 
+    def _require_recovery_variant(self) -> BuildIdentity:
+        if self.recovery_variant is None:
+            raise PyMobileDevice3Exception("The BuildManifest has no RecoveryOS variant for this device.")
+        return self.recovery_variant
+
+    async def _get_recovery_os_personalized_data(self, component: str) -> bytes:
+        tss = self.recovery.tss_recoveryos_root_ticket
+        if tss is None:
+            raise PyMobileDevice3Exception(f"Cannot personalize {component}: no recovery OS TSS ticket was obtained.")
+        return await self.get_personalized_data(component, tss=tss, build_identity=self._require_recovery_variant())
+
+    async def send_recovery_os_file_asset_image(self, message: dict[str, Any]) -> None:
+        fw_override_key = message.get("Arguments", {}).get("FWOverrideKey")
+        if not isinstance(fw_override_key, str):
+            raise ProtocolError(f"RecoveryOSFileAssetImage request without a FWOverrideKey: {message}")
+
+        assert self._restored is not None
+        prefix = "RecoveryOS"
+        if not fw_override_key.startswith(prefix):
+            self.logger.error(f"FWOverrideKey {fw_override_key!r} has unexpected prefix")
+            await self._restored.send({"RecoveryOSNoAssetFound": True})
+            return
+
+        # like idevicerestore, a missing asset is reported to restored instead of failing the restore
+        component = fw_override_key[len(prefix) :]
+        try:
+            data = await self._get_recovery_os_personalized_data(component)
+        except Exception:
+            self.logger.exception(f"Unable to get personalized component {component}. Trying to continue anyway.")
+            await self._restored.send({"RecoveryOSNoAssetFound": True})
+            return
+
+        self.logger.info(f"Sending {fw_override_key}")
+        await self._restored.send({"AdditionalBootImages": data})
+
+    async def send_recovery_os_iboot_fw_files_images(self, message: dict[str, Any]) -> None:
+        build_id_manifest = self._require_recovery_variant()["Manifest"]
+
+        firmware_files: dict[str, bytes] = {}
+        for component, manifest_entry in build_id_manifest.items():
+            if not isinstance(manifest_entry, dict):
+                continue
+            info = typing.cast(dict[str, Any], manifest_entry).get("Info", {})
+            if info.get("IsLoadedByiBoot") is not True and info.get("IsLoadedByiBootStage1") is not True:
+                continue
+            if "Path" not in info:
+                continue
+            try:
+                firmware_files[component] = await self._get_recovery_os_personalized_data(component)
+            except Exception:
+                self.logger.exception(f"Unable to get personalized component {component}, skipping it")
+
+        assert self._restored is not None
+        if not firmware_files:
+            self.logger.info("No iBoot firmware files. Continuing.")
+            await self._restored.send({"RecoveryOSNoAssetFound": True})
+            return
+
+        self.logger.info("Sending iBoot additional firmware files")
+        await self._restored.send({"AdditionalBootImages": firmware_files})
+
+    async def send_recovery_os_image(self, message: dict[str, Any]) -> None:
+        component = "OS"
+        path = self._require_recovery_variant().get_component_path(component)
+        service = await self._get_service_for_data_request(message)
+
+        self.logger.info(f"Sending RecoveryOS {component} now ({path})...")
+        chunk_size = 8192
+        with self.ipsw.open_path(path) as f:
+            first = True
+            while chunk := f.read(chunk_size):
+                await service.send_plist({"FileData": chunk}, fmt=FILE_DATA_FORMAT)
+                if first and chunk.startswith(b"AEA1"):
+                    self.logger.debug("First chunk in a AEA")
+                    try:
+                        url_asset_request = await asyncio.wait_for(service.recv_plist(), timeout=3)
+                        if "Arguments" in url_asset_request:
+                            await self.send_url_asset(url_asset_request)
+                        else:
+                            self.logger.debug(f"Unexpected message received: {url_asset_request}")
+                    except asyncio.exceptions.TimeoutError:
+                        self.logger.debug("No URLAsset was requested. Assuming it is not necessary")
+                first = False
+
+        await service.send_plist({"FileDataDone": True})
+        self.logger.info(f"Done sending RecoveryOS {component}")
+
+    async def send_recovery_os_version_data(self, message: dict[str, Any]) -> None:
+        recovery_variant = self._require_recovery_variant()
+        info = recovery_variant["Info"]
+        version_data = {key: info[key] for key in ("BuildNumber", "Variant", "BuildTrain") if key in info}
+        # idevicerestore reads Info.ProductMarketingVersion, which real manifests carry at the
+        # build identity's top level instead
+        product_version = info.get("ProductMarketingVersion", recovery_variant.get("ProductMarketingVersion"))
+        if product_version is not None:
+            version_data["ProductVersion"] = product_version
+
+        self.logger.info("Sending RecoveryOS version data")
+        assert self._restored is not None
+        await self._restored.send({"RecoveryOSVersionData": plistlib.dumps(version_data)})
+
     async def send_root_ticket(self, message: dict[str, Any]) -> None:
         self.logger.info("About to send RootTicket...")
         service = await self._get_service_for_data_request(message)
@@ -533,7 +635,7 @@ class Restore(BaseRestore):
         service = await self._get_service_for_data_request(message)
 
         flash_version_1 = False
-        llb_path = typing.cast(Any, self.build_identity).get_component("LLB", tss=self.recovery.tss).path
+        llb_path = self.build_identity.get_component("LLB", tss=self.recovery.tss).path
         llb_filename_offset = llb_path.find("LLB")
 
         arguments = message.get("Arguments")
@@ -552,7 +654,7 @@ class Restore(BaseRestore):
             firmware_files = typing.cast(dict[str, Any], firmware.get_files())
         except (KeyError, FileNotFoundError):
             self.logger.info("Getting firmware manifest from build identity")
-            build_id_manifest = typing.cast(dict[str, Any], self.build_identity["Manifest"])
+            build_id_manifest = self.build_identity["Manifest"]
             for component, manifest_entry in build_id_manifest.items():
                 if isinstance(manifest_entry, dict):
                     is_fw = plist_access_path(manifest_entry, ("Info", "IsFirmwarePayload"), bool)
@@ -598,7 +700,7 @@ class Restore(BaseRestore):
         for component in ("RestoreSEP", "SEP", "SepStage1"):
             if not self.build_identity.has_component(component):
                 continue
-            comp = typing.cast(Any, self.build_identity).get_component(component, tss=self.recovery.tss)
+            comp = self.build_identity.get_component(component, tss=self.recovery.tss)
             if comp.path:
                 if component == "SepStage1":
                     component = "SEPPatch"
@@ -762,7 +864,7 @@ class Restore(BaseRestore):
             request.add_common_tags(parameters)
             request.add_baseband_tags(parameters)
 
-            fdr_support = typing.cast(dict[str, Any], self.build_identity["Info"]).get("FDRSupport", False)
+            fdr_support = self.build_identity["Info"].get("FDRSupport", False)
             if fdr_support:
                 request.update({"ApProductionMode": True, "ApSecurityMode": True})
 
@@ -811,7 +913,7 @@ class Restore(BaseRestore):
         arguments = message["Arguments"]
         want_image_list = arguments.get(image_list_k)
         image_name = arguments.get("ImageName")
-        build_id_manifest = typing.cast(dict[str, Any], self.build_identity["Manifest"])
+        build_id_manifest = self.build_identity["Manifest"]
 
         if (
             (not want_image_list)
@@ -880,7 +982,7 @@ class Restore(BaseRestore):
     async def send_manifest(self) -> None:
         self.logger.debug("send_manifest")
         assert self._restored is not None
-        await self._restored.send({"ReceiptManifest": typing.cast(Any, self.build_identity).manifest})
+        await self._restored.send({"ReceiptManifest": self.build_identity.manifest})
 
     async def get_se_firmware_data(
         self, updater_name: str, info: dict[str, Any], arguments: dict[str, Any]
@@ -903,7 +1005,7 @@ class Restore(BaseRestore):
             else:
                 raise NotImplementedError("Neither 'SE,Firmware' nor 'SE,UpdatePayload' found in build identity.")
 
-        component_data = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        component_data = self.build_identity.get_component(comp_name).data
 
         if "DeviceGeneratedTags" in arguments:
             response = await self.get_device_generated_firmware_data(updater_name, info, arguments)
@@ -954,7 +1056,7 @@ class Restore(BaseRestore):
             raise PyMobileDevice3Exception("The TSS response has no 'Yonkers,Ticket' for the Secure Element firmware.")
 
         # now get actual component data
-        component_data = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        component_data = self.build_identity.get_component(comp_name).data
 
         firmware_data = {
             "YonkersFirmware": component_data,
@@ -1000,7 +1102,7 @@ class Restore(BaseRestore):
                 )
 
         # now get actual component data
-        component_data = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        component_data = self.build_identity.get_component(comp_name).data
         component_data = struct.pack("<L", len(component_data)) + b"\x00" * 12
 
         response["FirmwareData"] = component_data
@@ -1032,13 +1134,13 @@ class Restore(BaseRestore):
             self.logger.error('No "Rap,Ticket" in TSS response, this might not work')
 
         comp_name = "Rap,RTKitOS"
-        component_data = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        component_data = self.build_identity.get_component(comp_name).data
 
         ftab = Ftab(component_data)
 
         comp_name = "Rap,RestoreRTKitOS"
         if self.build_identity.has_component(comp_name):
-            rftab = Ftab(typing.cast(Any, self.build_identity).get_component(comp_name).data)
+            rftab = Ftab(self.build_identity.get_component(comp_name).data)
 
             component_data = rftab.get_entry_data(b"rrko")
             if component_data is None:
@@ -1068,7 +1170,7 @@ class Restore(BaseRestore):
             if response.get("BMU,Ticket") is None:
                 self.logger.warning('No "BMU,Ticket" in TSS response, this might not work')
 
-        component_data = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        component_data = self.build_identity.get_component(comp_name).data
         fw_map = plistlib.loads(component_data)
         fw_map["fw_map_digest"] = self.build_identity["Manifest"][comp_name]["Digest"]
 
@@ -1101,7 +1203,7 @@ class Restore(BaseRestore):
         if ticket is None:
             self.logger.warning('No "Baobab,Ticket" in TSS response, this might not work')
 
-        response["FirmwareData"] = typing.cast(Any, self.build_identity).get_component(comp_name).data
+        response["FirmwareData"] = self.build_identity.get_component(comp_name).data
 
         return response
 
@@ -1204,7 +1306,7 @@ class Restore(BaseRestore):
 
         comp_name = f"Timer,RTKitOS,{tag}"
         if self.build_identity.has_component(comp_name):
-            ftab = Ftab(typing.cast(Any, self.build_identity).get_component(comp_name).data)
+            ftab = Ftab(self.build_identity.get_component(comp_name).data)
             if ftab.tag != b"rkos":
                 self.logger.warning(f"Unexpected tag {ftab.tag}. continuing anyway.")
         else:
@@ -1212,7 +1314,7 @@ class Restore(BaseRestore):
 
         comp_name = f"Timer,RestoreRTKitOS,{tag}"
         if self.build_identity.has_component(comp_name):
-            rftab = Ftab(typing.cast(Any, self.build_identity).get_component(comp_name).data)
+            rftab = Ftab(self.build_identity.get_component(comp_name).data)
 
             component_data = rftab.get_entry_data(b"rrko")
             if component_data is None:
@@ -1694,10 +1796,17 @@ class Restore(BaseRestore):
             assert self._restored is not None
             await self._restored.send({"MsgType": "ReceivedFinalStatusMsg"})
         else:
-            if status in known_errors:
-                self.logger.error(known_errors[status])
-            else:
-                self.logger.error("unknown error")
+            # the device's own description (e.g. the downgrade check's refusal) says more than the code
+            try:
+                reason = message["Error"]["Content"]["UserInfo"]["Content"]["NSDescription"]["Content"].strip()
+            except (KeyError, TypeError, AttributeError):
+                reason = known_errors.get(status, "unknown error")
+            try:
+                # restored waits for this ack before it finishes its cleanup
+                assert self._restored is not None
+                await self._restored.send({"MsgType": "ReceivedFinalStatusMsg"})
+            finally:
+                raise RestoreFailedError(f"Restore failed with status {status}: {reason}", status)
 
     async def handle_checkpoint_msg(self, message: dict[str, Any]):
         self.logger.debug(f"checkpoint: {message}")
@@ -1835,7 +1944,7 @@ class Restore(BaseRestore):
             self._tasks.append(start_fdr_task(fdr_type.FDR_CTRL, udid=self._restored.udid))
 
         sep = typing.cast(dict[str, Any], self.build_identity["Manifest"]["SEP"]).get("Info")
-        spp = typing.cast(dict[str, Any], self.build_identity["Info"]).get("SystemPartitionPadding")
+        spp = self.build_identity["Info"].get("SystemPartitionPadding")
         opts = RestoreOptions(
             firmware_preflight_info=self._firmware_preflight_info,
             sep=sep,
@@ -1844,7 +1953,9 @@ class Restore(BaseRestore):
             restore_boot_args=self.recovery.restore_boot_args,
             spp=spp,
             restore_behavior=self.build_identity.restore_behavior,
-            msp=typing.cast(Any, self.build_identity).minimum_system_partition,
+            msp=self.build_identity.minimum_system_partition,
+            recovery_variant=self.recovery_variant,
+            recovery_os_partition_sizes=self._recovery_os_partition_sizes(),
         )
 
         # start the restore process
@@ -1863,12 +1974,21 @@ class Restore(BaseRestore):
             if message_type in self._handlers:
                 try:
                     await self._handlers[message_type](message)
+                except RestoreFailedError:
+                    # final: the device sends nothing more, so waiting for the next message would hang
+                    raise
                 except Exception:
                     self.logger.exception(f"Failed to handle {message_type}")
             else:
                 # there might be some other message types i'm not aware of, but I think
                 # at least the "previous error logs" messages usually end up here
                 self.logger.warning(f"unhandled message type received: {message}")
+
+    def _recovery_os_partition_sizes(self) -> Optional[tuple[int, int]]:
+        if self.recovery_variant is None:
+            return None
+        file_sizes = {member.filename: member.file_size for member in self.ipsw.filelist}
+        return recovery_os_partition_size(self.recovery_variant, file_sizes)
 
     async def update(self):
         self._preflight_info = await self.device.get_preflight_info()

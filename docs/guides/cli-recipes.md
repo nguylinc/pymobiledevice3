@@ -5,7 +5,15 @@ search:
 
 # CLI Recipes
 
-Common `pymobiledevice3` commands grouped by task.
+Common `pymobiledevice3` commands grouped by task. Every command has `--help`, which lists its
+arguments and options.
+
+Words in capitals (`DIRECTORY`, `PID`, `BUNDLE_ID`, ...) are placeholders for your own values. A
+bundle ID is an app's identifier, such as `com.apple.mobilesafari`; `pymobiledevice3 apps list`
+prints them. Commands under `developer` need Developer Mode turned on, and some also need the
+DeveloperDiskImage mounted (see [Developer Mode and DDI](#developer-mode-and-ddi)). On iOS 17+ many commands also
+need an RSD tunnel (the transport iOS 17+ uses for developer services); the CLI sets one up by
+itself, with no flag and no `sudo` ([iOS 17+ tunnels](ios17-tunnels.md) explains the options).
 
 ## Device Discovery and Connectivity
 
@@ -13,11 +21,22 @@ Common `pymobiledevice3` commands grouped by task.
 # List connected devices
 pymobiledevice3 usbmux list
 
-# Browse RemoteXPC devices over bonjour
-pymobiledevice3 bonjour rsd
+# Find iOS 17+ devices advertising RemoteXPC (Apple's developer-service protocol) on the local network.
+# On macOS this needs sudo: it pauses the host's remoted while it connects to each device
+sudo pymobiledevice3 bonjour rsd
 
-# Forward a host port to device port
+# Forward a host TCP port to a port on the device, over USB
 pymobiledevice3 usbmux forward HOST_PORT DEVICE_PORT
+
+# Pair with an Apple TV over the network, typing in the PIN it displays. Open Settings > Remotes and
+# Devices > Remote App and Devices on it first: it only takes lockdown connections from the network
+# while that screen is open. It is found over bonjour; pass its hostname or IP address to skip that
+pymobiledevice3 lockdown pair-wireless
+
+# Run a command against a device paired this way (or any device with Wi-Fi connections enabled),
+# found over bonjour or addressed directly
+pymobiledevice3 syslog live --mobdev2
+pymobiledevice3 syslog live --mobdev2-host HOSTNAME
 ```
 
 ## Logging and Diagnostics
@@ -44,7 +63,38 @@ pymobiledevice3 diagnostics restart
 # Pull crash reports
 pymobiledevice3 crash pull /path/to/crashes
 
-# Show the process list (diagnosticsd API; no developer tunnel required)
+# Print the latest panic report, with the call stack of the thread which panicked. Its user frames
+# are named using the Xcode device support of the device, which `developer fetch-symbols download`
+# creates; its kernel frames given the kernelcache the device ran (from its IPSW), and their
+# functions given the `kernel` directory of https://github.com/blacktop/symbolicator (requires `ipsw`)
+pymobiledevice3 crash parse-latest --match '^panic-full' \
+    --kernelcache kernelcache.release.iphone17 --kernel-signatures symbolicator/kernel
+
+# Or name the frames with a https://github.com/netanelc305/symbolicator-server which scanned the
+# IPSW of the device, with neither its device support nor its kernelcache on this host. Frames the
+# server does not name are left to the symbols of this host. `export PYCRASHREPORT_SERVER=URL`
+# gives the server once, to these commands and to `parse` of the crash shell
+pymobiledevice3 crash parse-latest --match '^panic-full' --symbol-server http://localhost:3993
+
+# Also list every thread of some processes of the panic (by name or pid), or of all of them.
+# `parse` and `parse-latest` of `crash shell` take the same options
+pymobiledevice3 crash parse-latest --match '^panic-full' -p logd -p 1
+pymobiledevice3 crash parse-latest --match '^panic-full' --all
+
+# A stackshot (`stacks-*.ips`, as sysdiagnose takes) takes the same options, and so does a panic
+# take `--running`, which lists only the threads which were on a CPU
+pymobiledevice3 crash parse-latest --match '^stacks-' -p SpringBoard
+pymobiledevice3 crash parse-latest --match '^stacks-' --running
+
+# A report of a process over its disk writes, CPU or wakeups limit gets its frames named, with the
+# call tree of each process sampled. `--all` of a crash lists the call stack of every thread of it
+pymobiledevice3 crash parse-latest --match 'diskwrites_resource' --all
+pymobiledevice3 crash parse-latest --match '^MobileSafari' --all
+
+# Remove only matching crash reports, without copying them
+pymobiledevice3 crash clear --match '^MobileSafari'
+
+# Show the process list (no Developer Mode, DDI or tunnel needed)
 pymobiledevice3 processes ps
 
 # Match process pids by name (like pgrep)
@@ -53,9 +103,12 @@ pymobiledevice3 processes pgrep SpringBoard
 
 ## Network Sniffing (PCAP)
 
+Every packet is labelled with the process that sent it; see
+[Capturing network traffic](packet-capture.md) for filtering by process in Wireshark and tshark.
+
 ```shell
-# Sniff all device traffic and write a pcap
-pymobiledevice3 pcap --out capture.pcap
+# Sniff all device traffic and save it for Wireshark
+pymobiledevice3 pcap --out capture.pcapng
 
 # Sniff only a given process, stopping after 100 packets
 pymobiledevice3 pcap --process backboardd -c 100
@@ -80,8 +133,19 @@ pymobiledevice3 apps list
 # Query specific app bundle IDs
 pymobiledevice3 apps query BUNDLE_ID1 BUNDLE_ID2
 
+# Dump contacts / calendars / Safari bookmarks / mail accounts without a backup
+pymobiledevice3 mobilesync dump contacts
+
+# Add or modify records (keyed by record id from `dump`; unknown ids add new records), then delete one
+# Use a plist instead of JSON for records with dates, such as calendar events
+pymobiledevice3 mobilesync push contacts changes.json
+pymobiledevice3 mobilesync delete contacts RECORD_ID
+
 # Full backup
 pymobiledevice3 backup2 backup --full DIRECTORY
+
+# Turn iCloud Backup on / off (needs a signed-in iCloud account)
+pymobiledevice3 backup2 cloud on
 
 # Preserve only selected backup payloads
 pymobiledevice3 backup2 backup --only messages DIRECTORY
@@ -91,7 +155,7 @@ pymobiledevice3 backup2 backup --only whatsapp DIRECTORY
 pymobiledevice3 backup2 backup --only contacts DIRECTORY
 pymobiledevice3 backup2 backup --only call_history DIRECTORY
 pymobiledevice3 backup2 backup --only bookmarks DIRECTORY
-pymobiledevice3 backup2 backup --only-regex '\\.(plist|db|db-shm|db-wal|sqlite|sqlite-shm|sqlite-wal|sqlitedb|sqlitedb-shm|sqlitedb-wal|storedata|storedata-shm|storedata-wal)$' DIRECTORY
+pymobiledevice3 backup2 backup --only-regex '\.(plist|db|db-shm|db-wal|sqlite|sqlite-shm|sqlite-wal|sqlitedb|sqlitedb-shm|sqlitedb-wal|storedata|storedata-shm|storedata-wal)$' DIRECTORY
 
 # `messages` keeps sms.db plus the complete SMS/iMessage attachment, part,
 # sticker, and recent-item trees. Filtering saves host disk space, but the
@@ -118,6 +182,28 @@ pymobiledevice3 profile install my.mobileconfig
 
 # Remove a profile by its identifier/name
 pymobiledevice3 profile remove com.example.profile
+```
+
+Supervised devices only: these commands escalate with the supervision identity passed as
+`--keybag` (a PEM holding the supervisor certificate and private key, e.g. from
+`profile create-keybag`).
+
+```shell
+# Save the passcode unlock token (the device must have no passcode yet); written with mode 0600
+pymobiledevice3 profile request-unlock-token --keybag keybag.pem unlock-token.bin
+
+# Later: remove the passcode without knowing it; the device then drops the pairing, so re-pair
+pymobiledevice3 profile clear-passcode --keybag keybag.pem unlock-token.bin
+pymobiledevice3 lockdown pair-supervised keybag.pem
+
+# Clear the Screen Time passcode (iOS 27.2 rejects it device-side)
+pymobiledevice3 profile clear-restrictions-password --keybag keybag.pem
+
+# Security status as JSON; PasscodePresent reliably tells whether a passcode is set
+pymobiledevice3 profile security-info --keybag keybag.pem
+
+# Set the wallpaper (--screen lock|home|both; iOS 16+ may apply it to both regardless)
+pymobiledevice3 profile set-wallpaper --keybag keybag.pem wallpaper.png --screen both
 ```
 
 ## Cryptexes (iOS 17+, RSD tunnel)
@@ -147,10 +233,10 @@ pymobiledevice3 cryptex uninstall com.apple.MobileAsset.DDI
 DeveloperDiskImage over `cryptexd` alone, without the image mounter: it has Apple sign a Cryptex1
 ticket for this device and installs the payloads, leaving the DDI's developer services (DVT,
 testmanagerd, …) usable. The end result is indistinguishable from a `mounter auto-mount` —
-`mounter list` reports it as a `Personalized` image at `/System/Developer`. In fact, from iOS 27
-`mounter auto-mount` itself installs this cryptex rather than mounting the older `PersonalizedDMG`,
-setting up the tunnel itself, since the cryptex is not tied to the boards listed in the DDI's build
-manifest and so also covers devices newer than the DDI.
+`mounter list` reports it as a `Personalized` image at `/System/Developer`. From iOS 27,
+`mounter auto-mount` itself installs this cryptex instead of mounting the older `PersonalizedDMG`:
+unlike the `PersonalizedDMG`, the cryptex is not tied to the boards listed in the DDI's build
+manifest, so it also covers devices newer than the DDI.
 
 !!! note "iOS 26.4 and later"
 
@@ -188,8 +274,8 @@ pymobiledevice3 cryptex auto-install --restore-dir /Library/Developer/DeveloperD
       `mounter query-nonce` silently falls back to the default nonce for an unrecognized
       `--image-type`.
 
-    `mounter` still wins when you have no tunnel: it works over plain USB, while every `cryptex`
-    command needs RSD.
+    `mounter` still wins when no tunnel can be set up: its queries work over plain USB, while every
+    `cryptex` command needs RSD.
 
 ## Streaming app install
 
@@ -221,14 +307,17 @@ pymobiledevice3 developer core-device watch appDataContainer --identifier com.ex
 pymobiledevice3 developer core-device launch-application com.example.app --console
 ```
 
-## App install records (iOS 17+, RSD tunnel)
+## App install records (iOS 17+)
 
 ```shell
 # LaunchServices install record (DB UUID/sequence, install path, persistent identifier)
-pymobiledevice3 apps install-record com.apple.Preferences --userspace
+pymobiledevice3 apps install-record com.apple.Preferences
 ```
 
 ## Darwin Notifications
+
+Darwin notifications are the system-wide named signals of `notify(3)`, which daemons post on state
+changes.
 
 ```shell
 # Post a notification
@@ -238,8 +327,9 @@ pymobiledevice3 notification post com.example.notification
 pymobiledevice3 notification observe com.example.notification
 ```
 
-On iOS 17+ with an RSD tunnel, `--remotexpc` talks to the notification proxy directly over
-RemoteXPC instead of tunnelling the lockdown service through its `.shim.remote` alias:
+On iOS 17+, `--remotexpc` talks to the notification proxy directly over RemoteXPC instead of
+tunnelling the lockdown service through its `.shim.remote` alias. This option does not set up the
+tunnel by itself, so request one explicitly with `--userspace` (or `--rsd`/`--tunnel`):
 
 ```shell
 pymobiledevice3 notification observe --remotexpc com.example.notification --userspace
@@ -247,8 +337,8 @@ pymobiledevice3 notification post --remotexpc com.example.notification --userspa
 ```
 
 Since iOS 27.2 a notification also carries a 64-bit state, which system daemons use to publish
-a current value (lock state, orientation, low power mode...). Reading and setting it needs an RSD
-tunnel:
+a current value (lock state, orientation, low power mode...). Reading and setting it goes over the
+RSD tunnel, which the CLI sets up by itself:
 
 ```shell
 # Read the current value
@@ -274,21 +364,41 @@ pymobiledevice3 springboard wallpaper-home-screen wallpaper.png
 ## Firmware Update
 
 ```shell
-# Update using local IPSW file
-pymobiledevice3 restore update -i /path/to/ipsw
+# Pick a signed build interactively, download it and update in place (keeps user data)
+pymobiledevice3 restore update
 
-# Update using IPSW URL
+# Update using a local IPSW file
+pymobiledevice3 restore update -i /path/to/firmware.ipsw
+
+# Update using an IPSW URL
 pymobiledevice3 restore update -i https://example.com/firmware.ipsw
 ```
 
+`--erase` restores instead, wiping the device. See the [restore guide](restore.md) for details.
+
 ## Developer Mode and DDI
 
-```shell
-# Enable Developer Mode
-pymobiledevice3 amfi enable-developer-mode
+Developer services (everything under `developer`) need Developer Mode (iOS 16+). Some also need
+the DeveloperDiskImage (DDI), an Apple-signed image that adds developer services to the device:
 
-# Auto-mount DeveloperDiskImage
+- **iOS < 17**: every developer service, including `developer dvt`, needs the DDI.
+- **iOS 17+**: `developer dvt` needs only Developer Mode. `developer core-device` always needs the
+  DDI.
+
+If a developer command fails with `InvalidServiceError`, mounting the DDI is the first thing to try.
+
+```shell
+# Check, then enable Developer Mode. Enabling restarts the device and only works when no passcode
+# is set; otherwise reveal the switch in Settings -> Privacy & Security and turn it on there
+pymobiledevice3 amfi developer-mode-status
+pymobiledevice3 amfi enable-developer-mode
+pymobiledevice3 amfi reveal-developer-mode
+
+# Mount the DeveloperDiskImage (needed again after every reboot)
 pymobiledevice3 mounter auto-mount
+
+# Trust the developer app signer of an installed provisioning profile (UUID from `provision list`)
+pymobiledevice3 amfi trust-app-signer PROFILE_UUID
 ```
 
 `mounter auto-mount` picks the right DeveloperDiskImage for the device's iOS version:
@@ -298,6 +408,14 @@ pymobiledevice3 mounter auto-mount
 | < 17.0 | the classic `DeveloperDiskImage.dmg` for that version, over the image mounter |
 | 17.0 - 26.x | the `PersonalizedDMG` over the image mounter |
 | 27.0+ | the Cryptex1 DDI over `cryptexd` |
+
+On iOS 17+, `--image cryptex|personalized-dmg` overrides that choice. For example, a device
+whose cryptexd cannot install the cryptex (`syslog live -m cryptexd` shows `staging failed`)
+can still mount the `PersonalizedDMG` with `mounter auto-mount --image personalized-dmg`,
+as long as the DDI's build manifest lists its board.
+
+An image that is already mounted is left alone. `mounter auto-mount --replace` removes it first,
+whichever way it was mounted, e.g. to swap an older Xcode's image for the current one.
 
 !!! note "Newer devices (e.g. the iPhone 18 series) only work with the Cryptex1 DDI"
 
@@ -309,23 +427,24 @@ pymobiledevice3 mounter auto-mount
     Apple's signing server decides. This is also how Xcode supports these devices, which run iOS
     27 or later, where `auto-mount` installs the cryptex (as does `cryptex auto-install`).
 
-Installing the Cryptex1 DDI needs an RSD tunnel; you don't need to pass one: the CLI sets up a no-root tunnel and retries by itself
-(*"Trying again over ... since RSD is required for this command"*). All variants are downloaded
+Installing the Cryptex1 DDI needs an RSD tunnel; you don't need to pass one: the CLI sets up a
+no-root tunnel and retries by itself (*"Trying again over ... since RSD is required for this
+command"*). All variants are downloaded
 and cached under `~/.pymobiledevice3` (`$XDG_DATA_HOME/pymobiledevice3` on new Linux installs),
 and the iOS 17+ ones end up mounted at `/System/Developer`. See
 [Cryptexes](#cryptexes-ios-17-rsd-tunnel) for installing the cryptex directly.
 
-For iOS 17+ tunnel setup, see:
-[iOS 17+ tunnels](ios17-tunnels.md)
-
 ## DVT Examples
 
+DVT is the developer-tools service Xcode and Instruments use. These commands need Developer Mode,
+plus a mounted DDI on iOS < 17 ([above](#developer-mode-and-ddi)).
+
 ```shell
-# Simulate location (iOS < 17.0)
-pymobiledevice3 developer simulate-location set -- lat long
+# Simulate location (iOS < 17.0); `--` lets a negative coordinate through
+pymobiledevice3 developer simulate-location set -- LATITUDE LONGITUDE
 
 # Simulate location (iOS >= 17.0)
-pymobiledevice3 developer dvt simulate-location set -- lat long
+pymobiledevice3 developer dvt simulate-location set -- LATITUDE LONGITUDE
 
 # Play GPX route
 pymobiledevice3 developer dvt simulate-location play route.gpx
@@ -336,7 +455,7 @@ pymobiledevice3 developer dvt simulate-location play route.gpx 500
 # Clear simulated location
 pymobiledevice3 developer dvt simulate-location clear
 
-# Take a screenshot
+# Take a screenshot of the main screen (an unfolded foldable: use `core-device screen-capture screenshot`)
 pymobiledevice3 developer dvt screenshot /path/to/screen.png
 
 # Detailed process list
@@ -358,7 +477,7 @@ pymobiledevice3 developer dvt sysmon process monitor process --filter name=MyApp
 # Stream oslog
 pymobiledevice3 developer dvt oslog
 
-# Stream oslog as NDJSON. Each record also carries the message's format string and its arguments
+# Stream oslog as NDJSON (one JSON object per line). Each record also carries the message's format string and its arguments
 pymobiledevice3 developer dvt oslog --format json
 
 # Kill a process
@@ -371,7 +490,7 @@ pymobiledevice3 developer dvt vm-regions PID
 # Save the memory graph of a running app; prints the leak count and addresses as JSON
 pymobiledevice3 developer dvt memgraph PID app.memgraph
 
-# Inspect it on macOS with leaks(1), heap(1) or vmmap(1)
+# Inspect it with leaks(1), heap(1) or vmmap(1), which ship with macOS only
 leaks app.memgraph
 
 # To see where each allocation was made, launch the app with malloc stack logging first;
@@ -380,7 +499,7 @@ pymobiledevice3 developer dvt launch --env MallocStackLogging=1 com.example.app
 pymobiledevice3 developer dvt memgraph PID app.memgraph
 malloc_history app.memgraph --fullStacks ADDRESS
 
-# Launch timing, image and dlopen counts as the dynamic loader recorded them
+# Launch timing, image and dlopen counts as the dynamic loader recorded them (debuggable apps only)
 pymobiledevice3 developer dvt dyld-metrics PID
 
 # Launch an app and summarize its heap allocations by class once interrupted (or after --duration)
@@ -400,7 +519,7 @@ pymobiledevice3 developer dvt ls PATH
 # Launch an app
 pymobiledevice3 developer dvt launch com.apple.mobilesafari
 
-# Live KDebug parsing (strace-like). Unfiltered, the device emits events faster than they can
+# Live kdebug (kernel event trace) parsing, strace-like; "Tracing with kdebug" covers the details. Unfiltered, the device emits events faster than they can
 # be parsed, so output fails once it falls --max-lag (2s) behind, or skips ahead (with a warning on
 # stderr) with --skip-behind; --bsc / --class-filters / --subclass-filters filter on the device (by
 # subclass at most). On exit it prints how many events were read, dropped by the device and
@@ -430,20 +549,16 @@ pymobiledevice3 developer dvt core-profile-session parse-live --dyld
 pymobiledevice3 developer dvt core-profile-session parse-live --xpc --process SpringBoard
 pymobiledevice3 developer dvt core-profile-session parse-live --dispatch --runloop
 
-# One event by its trace code name; `events TEXT` finds the name
+# Events by their trace code name (the device filters each event's subclass, and the other events
+# in it are dropped right after decoding). `events TEXT` finds a name, `events` alone lists them all
 pymobiledevice3 developer dvt core-profile-session events dlsym
-pymobiledevice3 developer dvt core-profile-session parse-live -e DBG_DYLD_TIMING_DLSYM
+pymobiledevice3 developer dvt core-profile-session parse-live -e DBG_DYLD_TIMING_DLOPEN -e DBG_DYLD_TIMING_DLSYM
 
 # One JSON object per trace (time, thread, pid, process, event, parsed fields and text), e.g. for jq.
 # On a terminal, traces are otherwise colored by what they show; --color-mode fast colors only the columns
 pymobiledevice3 developer dvt core-profile-session parse-live --fs --json | jq -c 'select(.process == "MobileSafari")'
 
-# Any events by their trace code name; the device filters each event's subclass, and the other events
-# in it are dropped right after decoding. `events` lists the names
-pymobiledevice3 developer dvt core-profile-session parse-live -e DBG_DYLD_TIMING_DLOPEN -e DBG_DYLD_TIMING_DLSYM
-pymobiledevice3 developer dvt core-profile-session events
-
-# Save KDebug events to file
+# Save kdebug events to a file
 pymobiledevice3 developer dvt core-profile-session save FILENAME
 
 # Print the call stacks of every thread of every process (or of one: --process PID/NAME).
@@ -456,6 +571,12 @@ pymobiledevice3 developer dvt core-profile-session stackshot --process SpringBoa
 # Requires `ipsw`; --kernelcache alone names the kernel image of each frame
 pymobiledevice3 developer dvt core-profile-session stackshot \
     --kernelcache kernelcache.release.iphone17 --kernel-signatures symbolicator/kernel
+
+# Symbolicate both the user and the kernel frames with a
+# https://github.com/netanelc305/symbolicator-server which scanned the IPSW of the device, with
+# neither its device support nor its kernelcache on this host (also given once by
+# `export PYCRASHREPORT_SERVER=URL`)
+pymobiledevice3 developer dvt core-profile-session stackshot --symbol-server http://localhost:3993
 
 # Device information
 pymobiledevice3 developer dvt device-information
@@ -472,11 +593,11 @@ pymobiledevice3 developer dvt fps
 
 ## Core Device (iOS 17+)
 
-These commands talk to iOS 17+ `CoreDevice` services through the RSD tunnel.
-See [iOS 17+ tunnels](ios17-tunnels.md) for tunnel setup.
+These commands talk to iOS 17+ `CoreDevice` services (the ones Xcode's `devicectl` uses) through
+the RSD tunnel, which the CLI sets up by itself.
 
 !!! note "Prerequisites"
-    These require both an RSD tunnel **and** the Developer Disk Image (DDI) mounted. Mount it once
+    These always require Developer Mode and the Developer Disk Image (DDI) mounted. Mount it once
     per boot with:
 
     ```shell
@@ -484,7 +605,7 @@ See [iOS 17+ tunnels](ios17-tunnels.md) for tunnel setup.
     ```
 
 ```shell
-# Take a screenshot (PNG)
+# Take a screenshot (PNG) of the display in use -- on a foldable, the lit panel
 pymobiledevice3 developer core-device screen-capture screenshot /path/to/screen.png
 
 # Fetch an application's icon (PNG). Size is given in points; pixel size is size * scale
@@ -498,7 +619,7 @@ pymobiledevice3 developer core-device fetch-app-icon com.example.app /path/to/ic
 ### HID input
 
 ```shell
-# Press a named hardware button (home, power, lock, sleep, volume-up, volume-down, mute, siri)
+# Press a named hardware button (home, lock, volume-up, volume-down, mute, siri)
 pymobiledevice3 developer core-device hid button home press
 
 # Hold/release a named button (states: down, up, canceled)
@@ -508,16 +629,31 @@ pymobiledevice3 developer core-device hid button volume-up up
 # Press by raw HID (usage_page, usage_code) — decimal or 0xHEX
 pymobiledevice3 developer core-device hid raw-button 0x0C 0x40 press
 
+# Touch, with X/Y as fractions of the screen (0..1); no media stream needed
+pymobiledevice3 developer core-device hid tap 0.5 0.5
+pymobiledevice3 developer core-device hid drag 0.5 0.8 0.5 0.2
+
+# Swipe up from the bottom edge (home)
+pymobiledevice3 developer core-device hid drag --edge bottom 0.5 0.995 0.5 0.6
+
+# Pinch out with a second finger
+pymobiledevice3 developer core-device hid drag 0.5 0.45 0.5 0.25 --second 0.5 0.55 0.5 0.75
+
 # List the device's registered HID surfaces (each has a _ServiceID).
 # Touch goes via 257 (mainTouchscreen) or 1281 (touchscreenGesture).
 pymobiledevice3 developer core-device universal-hid-service list-connected
 
 # Deliver a raw HID report to a connected surface. The layout is
 # surface-specific; capture devicectl traffic with misc/remotexpc_sniffer.py
-# to learn it for a new surface.
-pymobiledevice3 developer core-device universal-hid-service send-report 1281 <hex>
+# (in a source checkout) to learn it for a new surface.
+pymobiledevice3 developer core-device universal-hid-service send-report 1281 HEX_REPORT
 
-# --- touch gestures (auto-managed media stream — see hid_service.py) ---
+# --- touch gestures (the media stream they need is managed automatically) ---
+#
+# Each command runs a mirroring session, which takes the device's one media
+# stream and interrupts the camera. For taps and drags with one or two
+# fingers, prefer `hid tap` / `hid drag` above; these are for more fingers,
+# pointer swipes, batched sessions and the keyboard.
 #
 # X/Y are UInt16 (0..65535) normalised across the device's screen, so
 # (0, 0) is top-left and (65535, 65535) is bottom-right regardless of the
@@ -526,6 +662,9 @@ pymobiledevice3 developer core-device universal-hid-service send-report 1281 <he
 #   top-center            (32768,  5000)
 #   bottom-center         (32768, 60000)
 #   home-indicator area   (32768, 62000+)
+#
+# On a device with several displays, the gestures go to the display in use;
+# --touch-service-id picks another display's touchscreen (see list-connected).
 #
 # To convert from pixel coordinates, query the device's pixel size first:
 #   pymobiledevice3 developer core-device get-display-info
@@ -537,6 +676,13 @@ pymobiledevice3 developer core-device universal-hid-service tap -- 32768 32768
 
 # Drag from near the top to near the bottom (e.g. pull-down)
 pymobiledevice3 developer core-device universal-hid-service drag -- 32768 5000 32768 60000
+
+# Multi-finger (up to 5): two-finger tap at X Y pairs
+pymobiledevice3 developer core-device universal-hid-service multi-tap -- 26000 30000 40000 30000
+
+# Multi-finger drag, X1 Y1 X2 Y2 (start, end) per finger: apart = zoom in,
+# together = pinch, parallel = multi-finger swipe
+pymobiledevice3 developer core-device universal-hid-service multi-drag -- 28000 28000 12000 20000 37536 32000 53536 40000
 
 # Pure pointer-motion gesture (moves cursor without registering a contact)
 pymobiledevice3 developer core-device universal-hid-service swipe -- 100 400 700 400
@@ -556,7 +702,8 @@ pymobiledevice3 developer core-device universal-hid-service key backspace --coun
 ### Screen streaming (HEVC video)
 
 Two ways to view (and control) the device's screen live, both fed by the same
-device-initiated HEVC stream over the RSD tunnel:
+device-initiated HEVC stream over the RSD tunnel. Both need **iOS 27 or later**:
+older devices never send the stream, so these commands refuse to start on them.
 
 - **`serve-web`** — serves the screen over HTTP for any modern browser; the
   HEVC decode happens in-browser via WebCodecs, so it works cross-platform with
@@ -579,6 +726,10 @@ pymobiledevice3 developer core-device display get-media-stream-server-status
 pymobiledevice3 developer core-device display serve-web
 # then open http://127.0.0.1:8080/
 
+# On a device with several displays (a foldable) both show the display in use and follow a
+# fold/unfold; pin one with --display-id (see get-display-info)
+pymobiledevice3 developer core-device display serve-web --display-id 2
+
 # Serve the device screen as a VNC (RFB 3.8) server, macOS-only (see notes above)
 pymobiledevice3 developer core-device display serve-vnc
 # then Finder ⌘K -> vnc://127.0.0.1:5901
@@ -592,6 +743,7 @@ pymobiledevice3 developer core-device display serve-vnc --bind 0.0.0.0 --passwor
 pymobiledevice3 developer core-device display start-video-stream /tmp/cap.rtp --duration 10
 
 # Convert that capture to an Annex-B .h265 bitstream playable by ffplay/VLC
+# (misc/rtp_dump.py is in a source checkout, not in the installed package)
 misc/rtp_dump.py /tmp/cap.rtp /tmp/cap.h265
 ffplay -framerate 60 /tmp/cap.h265
 ```
@@ -639,7 +791,8 @@ pymobiledevice3 developer core-device location available-scenarios
 ## WebInspector Automation
 
 ```shell
-# JavaScript shell on open tab (requires Web Inspector enabled)
+# JavaScript shell on open tab (requires Web Inspector enabled: Settings -> Apps -> Safari ->
+# Advanced, or Settings -> Safari -> Advanced before iOS 18)
 pymobiledevice3 webinspector js-shell
 
 # JavaScript shell filtered to one app's WebViews
@@ -654,7 +807,7 @@ pymobiledevice3 webinspector js-shell --no-replayed-log
 # List opened tabs
 pymobiledevice3 webinspector opened-tabs
 
-# JavaScript shell on automation tab (requires Remote Automation enabled)
+# JavaScript shell on automation tab (requires Remote Automation enabled, next to Web Inspector)
 pymobiledevice3 webinspector js-shell --automation
 
 # JavaScript automation shell for a specific app
@@ -667,6 +820,7 @@ pymobiledevice3 webinspector launch URL
 pymobiledevice3 webinspector shell
 
 # CDP bridge: debug pages with Chrome DevTools or VS Code
-# (see the WebView debugging guide)
 pymobiledevice3 webinspector cdp
 ```
+
+See [WebView debugging](webview-debugging.md) for the CDP bridge and the device setup in detail.

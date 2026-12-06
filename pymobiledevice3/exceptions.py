@@ -1,11 +1,13 @@
 __all__ = [
     "AccessDeniedError",
+    "AfcDeleteError",
     "AfcException",
     "AfcFileNotFoundError",
     "AlreadyMountedError",
     "AmfiError",
     "ArbitrationError",
     "ArgumentError",
+    "AutomationSessionUnavailableError",
     "BackupFilterPasswordRequiredError",
     "BadCommandError",
     "BadDevError",
@@ -35,6 +37,8 @@ __all__ = [
     "IncorrectModeError",
     "InspectorEvaluateError",
     "InternalError",
+    "InvalidBackupError",
+    "InvalidBackupPasswordError",
     "InvalidConnectionError",
     "InvalidHostIDError",
     "InvalidServiceError",
@@ -56,6 +60,7 @@ __all__ = [
     "PairingDialogResponsePendingError",
     "PairingError",
     "PasscodeRequiredError",
+    "PasscodeSetError",
     "PasswordRequiredError",
     "ProcessInspectionError",
     "ProfileError",
@@ -78,6 +83,7 @@ __all__ = [
     "UnsupportedCommandError",
     "UserDeniedPairingError",
     "UserspaceTunnelUnavailableError",
+    "WallpaperImageUnavailableError",
     "WdaError",
     "WebInspectorNotEnabledError",
     "WirError",
@@ -163,6 +169,10 @@ class BackupFilterPasswordRequiredError(PyMobileDevice3Exception):
     """The backup is encrypted, so filtering it needs the backup password."""
 
 
+class InvalidBackupPasswordError(PyMobileDevice3Exception):
+    """The given password does not unlock the encrypted backup."""
+
+
 class StartServiceError(PyMobileDevice3Exception):
     """The device refused to start the service."""
 
@@ -173,7 +183,7 @@ class StartServiceError(PyMobileDevice3Exception):
                 "Full discussion is available in: https://github.com/doronz88/pymobiledevice3/issues/1515"
             )
         else:
-            description = f"Failed to start: {service_name} with. Received error: {message}."
+            description = f"Failed to start {service_name}. Received error: {message}."
         super().__init__(description)
         self.service_name = service_name
         self.message = message
@@ -213,7 +223,7 @@ class DeviceNotFoundError(PyMobileDevice3Exception):
 
 
 class TunneldConnectionError(PyMobileDevice3Exception):
-    """Unable to connect to tunneld. Start one with `sudo python3 -m pymobiledevice3 remote tunneld`."""
+    """Unable to connect to tunneld. Start one with `sudo pymobiledevice3 remote tunneld`."""
 
 
 class MuxException(PyMobileDevice3Exception):
@@ -267,6 +277,14 @@ class AfcException(PyMobileDevice3Exception, OSError):
 
 class AfcFileNotFoundError(AfcException):
     """The file does not exist on the device."""
+
+
+class AfcDeleteError(AfcException):
+    """Some paths could not be deleted; ``failures`` maps each one to the device's AfcError code for it."""
+
+    def __init__(self, message: str, failures: dict[str, int]) -> None:
+        super().__init__(message, None)
+        self.failures = failures
 
 
 class DvtException(PyMobileDevice3Exception):
@@ -344,6 +362,10 @@ class ConnectionTerminatedError(PyMobileDevice3Exception):
     """Connection was terminated abruptly."""
 
 
+class WallpaperImageUnavailableError(PyMobileDevice3Exception):
+    """SpringBoard has no image of the home screen wallpaper to export (e.g. a poster-based wallpaper)."""
+
+
 class StreamClosedError(ConnectionTerminatedError):
     """The device closed the stream."""
 
@@ -358,6 +380,10 @@ class ScreencastUnavailableError(PyMobileDevice3Exception):
 
 class RemoteAutomationNotEnabledError(PyMobileDevice3Exception):
     """Remote Automation is disabled. Enable it in Settings > Apps > Safari > Advanced > Remote Automation."""
+
+
+class AutomationSessionUnavailableError(PyMobileDevice3Exception):
+    """The application did not start a Web Inspector automation session in time."""
 
 
 class WirError(PyMobileDevice3Exception):
@@ -399,7 +425,7 @@ class DeviceAlreadyInUseError(ArbitrationError):
 
 
 class DeveloperModeIsNotEnabledError(PyMobileDevice3Exception):
-    """Developer Mode is disabled. You can try to enable it using: python3 -m pymobiledevice3 amfi
+    """Developer Mode is disabled. You can try to enable it using: pymobiledevice3 amfi
     enable-developer-mode
     """
 
@@ -508,6 +534,10 @@ class CloudConfigurationAlreadyPresentError(ProfileError):
     """
 
 
+class PasscodeSetError(ProfileError):
+    """The device has a passcode set, so its keybag refuses to mint an unlock token. Remove the passcode first."""
+
+
 class IRecvError(PyMobileDevice3Exception):
     """Talking to the device in Recovery/DFU mode failed."""
 
@@ -537,6 +567,59 @@ class MessageNotSupportedError(PyMobileDevice3Exception):
 
 class InvalidServiceError(LockdownError):
     """The device does not offer the requested service."""
+
+
+class DeveloperDiskImageServiceError(InvalidServiceError):
+    """The device does not offer a service that its DeveloperDiskImage provides."""
+
+    def __init__(
+        self,
+        service_name: str,
+        mounted_build: Optional[str],
+        mounted_includes_service: Optional[bool],
+        first_build: str,
+        last_build: Optional[str],
+        expected_build: str,
+        identifier: Optional[str],
+        product_version: str,
+    ) -> None:
+        replace = "`pymobiledevice3 mounter auto-mount --replace`"
+        message = f"The device does not offer the {service_name} service, which its DeveloperDiskImage provides, and "
+        if last_build is not None:
+            # A newer DDI dropped the service: there is nothing to mount that brings it back
+            mounted = "none is mounted" if mounted_build is None else f"the mounted one is {mounted_build or 'unknown'}"
+            message += (
+                f"{mounted}. DeveloperDiskImages include this service from {first_build} to {last_build} only, so "
+                f"the {expected_build} one that pymobiledevice3 mounts does not."
+            )
+        elif mounted_build is None:
+            message += "none is mounted. Mount one with `pymobiledevice3 mounter auto-mount`."
+        elif mounted_includes_service:
+            message += (
+                f"the mounted one ({mounted_build}) includes it: either iOS {product_version} does not offer this "
+                f"service on this device, or the image's daemons failed to load. To rule out the latter, mount it "
+                f"again: {replace}."
+            )
+        else:
+            lacks = "does not include it" if mounted_includes_service is False else "may not include it"
+            message += (
+                f"the mounted one ({mounted_build or 'of an unknown build'}) {lacks}: DeveloperDiskImages include "
+                f"this service from {first_build} on. Replace it with the {expected_build} one: {replace}."
+            )
+        super().__init__(message, identifier, product_version)
+        #: the service the device does not offer
+        self.service_name = service_name
+        #: build id of the mounted DeveloperDiskImage: ``None`` when none is mounted, ``""`` when the
+        #: device does not report the build of the one that is
+        self.mounted_build = mounted_build
+        #: whether the mounted DeveloperDiskImage provides the service; ``None`` when that cannot be told
+        self.mounted_includes_service = mounted_includes_service
+        #: build id of the first known DeveloperDiskImage that provides the service
+        self.first_build = first_build
+        #: build id of the last known DeveloperDiskImage that provides the service, when a newer one dropped it
+        self.last_build = last_build
+        #: build id of the DeveloperDiskImage this release mounts
+        self.expected_build = expected_build
 
 
 class DeviceFeatureNotSupportedError(LockdownError):
@@ -646,6 +729,10 @@ class NotEnoughDiskSpaceError(PyMobileDevice3Exception):
     """This computer does not have enough disk space for the operation."""
 
 
+class InvalidBackupError(PyMobileDevice3Exception):
+    """The device found the backup on this computer invalid, for example missing files its manifest lists."""
+
+
 class DeprecationError(PyMobileDevice3Exception):
     """Failed to query MobileGestalt: it is deprecated on iOS 17.4 and later."""
 
@@ -743,3 +830,11 @@ class WdaError(PyMobileDevice3Exception):
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class RestoreFailedError(PyMobileDevice3Exception):
+    """The device reported that the restore failed."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status

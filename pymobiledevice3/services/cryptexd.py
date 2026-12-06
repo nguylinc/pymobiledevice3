@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import enum
 import logging
@@ -164,6 +165,13 @@ CLIENT_VERSION = 3
 #: difference to that. Nothing here shows what ends a ``persistence`` of 2, or how 1 differs.
 DDI_PERSISTENCE = 2
 DDI_NONCE_PERSISTENCE = 1
+
+#: Seconds `CryptexdService.install` waits for cryptexd's reply once every payload is pushed.
+#:
+#: cryptexd can fail an install without ever replying: on a virtual iPhone 27.0 (24A435) whose
+#: kernel sandbox denies it ``F_SETPROTECTIONCLASS``, it logs "staging failed [1: Operation not
+#: permitted]" and leaves the connection open and silent, so an unbounded wait hangs forever.
+INSTALL_REPLY_TIMEOUT = 60
 
 #: Earliest iOS that installs the DeveloperDiskImage as a cryptex; below it the DDI goes through the
 #: image mounter's PersonalizedDMG, as `auto_mount` does there. Read from the firmware, two things
@@ -475,7 +483,7 @@ class CryptexdService(RemoteService):
         :param nonce_persistence: nonce persistence mode.
         :param auth: authentication mode.
         :raises CryptexdError: if the daemon rejected the request, the install failed, or the daemon
-            closed the connection without replying.
+            closed the connection or sent no reply within `INSTALL_REPLY_TIMEOUT` seconds.
         :raises DeviceFeatureNotSupportedError: if the device does not advertise the
             ``CryptexInstall`` capability.
         """
@@ -504,7 +512,13 @@ class CryptexdService(RemoteService):
             await connection.send_request({"routine": "install", "argv": argv}, wanting_reply=True)
             for transfer_id, (_, payload) in enumerate(transfers, start=1):
                 await connection.send_file_transfer(transfer_id, payload)
-            response = await connection.receive_response()
+            response = await asyncio.wait_for(connection.receive_response(), INSTALL_REPLY_TIMEOUT)
+        except asyncio.TimeoutError as e:
+            raise CryptexdError(
+                f"install failed: cryptexd did not reply within {INSTALL_REPLY_TIMEOUT} seconds of receiving "
+                "the payloads, so it most likely failed without replying; "
+                "`pymobiledevice3 syslog live -m cryptexd` shows why"
+            ) from e
         except ConnectionTerminatedError as e:
             raise CryptexdError(
                 "install failed: cryptexd closed the connection without replying, so it most likely "
@@ -554,8 +568,9 @@ class CryptexdService(RemoteService):
         :param restore_dir: an unpacked DDI ``Restore`` directory; defaults to the cached download
             from the DeveloperDiskImage repository, so no Xcode installation is required.
         :returns: the installed cryptex, as reported back by `copy_installed`.
-        :raises AlreadyMountedError: if the DDI cryptex is already installed, or the image mounter
-            already has a Personalized image mounted.
+        :raises AlreadyMountedError: if a Personalized image is already mounted, be it the DDI
+            cryptex or one the image mounter mounted. A DDI cryptex that is installed but no
+            longer mounted is replaced instead.
         :raises CryptexdError: if the daemon rejected the image.
         :raises TSSError: if Apple refused to sign the personalization request.
         :raises DeviceFeatureNotSupportedError: below `DDI_CRYPTEX_MIN_VERSION`.
@@ -563,12 +578,22 @@ class CryptexdService(RemoteService):
         # Before asking Apple to sign anything the device cannot mount
         require_ddi_cryptex_support(self.rsd.product_version, self.rsd.udid)
         already_installed = await self._installed_ddi()
-        if already_installed is not None:
+        mounted = await self._ddi_mounted_by_image_mounter()
+        if already_installed is not None and mounted:
             raise AlreadyMountedError(
                 f"The {already_installed.identifier} {already_installed.version} cryptex is already installed."
             )
-        if await self._ddi_mounted_by_image_mounter():
+        if mounted:
             raise AlreadyMountedError("A Personalized developer disk image is already mounted by the image mounter.")
+        if already_installed is not None:
+            # The image mounter can unmount a cryptex's image (`mounter umount-personalized`) while
+            # cryptexd keeps the cryptex installed: nothing is at /System/Developer, yet installing
+            # over it fails with EEXIST. Observed on iPhone19,4 27.2.1.
+            logger.warning(
+                f"The {already_installed.identifier} {already_installed.version} cryptex is installed but its "
+                "image is not mounted; uninstalling it to install it again"
+            )
+            await self.uninstall(already_installed.identifier)
 
         assets = load_cryptex1_assets(restore_dir)
         request = TSSRequest()
@@ -594,14 +619,27 @@ class CryptexdService(RemoteService):
         return ddi
 
     async def _ddi_mounted_by_image_mounter(self) -> bool:
-        """Whether the image mounter has a Personalized image mounted at ``/System/Developer``.
+        """Whether the image mounter reports a Personalized image mounted at ``/System/Developer``.
 
-        Such an image is not a cryptex, so `copy_installed` does not report it, yet it holds the
-        mount path the DDI cryptex needs: installing over it fails with
+        It reports the DDI cryptex while that is mounted, and also an image it mounted itself. The
+        latter is not a cryptex, so `copy_installed` does not report it, yet it holds the mount
+        path the DDI cryptex needs: installing over it fails with
         ``mkdir custom mount path: /System/Developer [17: File exists]``.
         """
         async with PersonalizedImageMounter(lockdown=self.rsd) as mounter:
             return await mounter.is_image_mounted(PersonalizedImageMounter.IMAGE_TYPE)
+
+    async def uninstall_ddi(self) -> Optional[InstalledCryptex]:
+        """
+        Uninstall the DeveloperDiskImage cryptex, if one is installed.
+
+        :returns: the cryptex that was uninstalled, or ``None`` if none was installed.
+        :raises CryptexdError: if removal failed.
+        """
+        installed = await self._installed_ddi()
+        if installed is not None:
+            await self.uninstall(installed.identifier)
+        return installed
 
     async def _installed_ddi(self) -> Optional[InstalledCryptex]:
         """Return the installed DeveloperDiskImage cryptex, or ``None`` if there is none."""

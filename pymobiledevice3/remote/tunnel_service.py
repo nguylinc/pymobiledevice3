@@ -1,9 +1,6 @@
 import asyncio
 import base64
-import binascii
-import contextlib
 import dataclasses
-import hashlib
 import inspect
 import json
 import logging
@@ -25,21 +22,14 @@ from socket import create_connection
 from ssl import VerifyMode
 from typing import TYPE_CHECKING, Annotated, Any, Callable, NamedTuple, Optional, TextIO, Union, cast
 
-import opack2
 from bytestruct import (
     GREEDY_BYTES,
-    U8,
     U16_BE,
     BinaryParseError,
     BinaryStruct,
-    ByteReader,
     Bytes,
-    BytesLike,
     Const,
-    OpenIntEnum,
     Prefixed,
-    TruncatedDataError,
-    u8,
 )
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives._serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
@@ -57,9 +47,6 @@ from qh3.quic import packet_builder
 from qh3.quic.configuration import QuicConfiguration
 from qh3.quic.connection import QuicConnection
 from qh3.quic.events import ConnectionTerminated, DatagramFrameReceived, QuicEvent, StreamDataReceived
-from srptools import SRPClientSession, SRPContext, SRPServerSession
-from srptools import utils as _srptools_utils
-from srptools.constants import PRIME_3072, PRIME_3072_GEN
 
 from pymobiledevice3.lockdown_service_provider import LockdownServiceProvider
 from pymobiledevice3.osu.os_utils import get_os_utils
@@ -101,9 +88,18 @@ from pymobiledevice3.pair_records import (
     iter_remote_pair_records_by_identifier,
 )
 from pymobiledevice3.remote.common import TunnelProtocol
+from pymobiledevice3.remote.pair_setup import (
+    PairingDataComponentTLV8,
+    PairingDataComponentTLVBuf,
+    PairingDataComponentType,
+    describe_pairing_error,
+    opack_loads,
+)
+from pymobiledevice3.remote.pair_setup import opack_dumps as dumps
 from pymobiledevice3.remote.remote_service import RemoteService
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService, parse_device_kvs_data
 from pymobiledevice3.remote.siphash import compute_auth_tag, validate_auth_tag
+from pymobiledevice3.remote.srp import SrpClient, SrpServer
 from pymobiledevice3.remote.utils import get_rsds, resume_remoted_if_required, stop_remoted_if_required
 from pymobiledevice3.remote.xpc_message import XpcInt64Type, XpcUInt64Type
 from pymobiledevice3.service_connection import ServiceConnection
@@ -112,12 +108,9 @@ from pymobiledevice3.utils import current_task_name as _current_task_name
 
 # These third-party helpers ship only partial type information (Unknown-typed parameters/returns);
 # re-expose them through casts so downstream call sites stay typed.
-dumps = cast(Callable[[Any], bytes], cast(Any, opack2).dumps)
-opack_loads = cast(Callable[[bytes], Mapping[Any, Any]], cast(Any, opack2).loads)
 aioquic_connect = cast(
     Callable[..., AbstractAsyncContextManager[QuicConnectionProtocol]], cast(Any, _aioquic_client).connect
 )
-hex_from = cast(Callable[[Any], Union[str, bytes]], cast(Any, _srptools_utils).hex_from)
 
 DEFAULT_INTERFACE_NAME = "pymobiledevice3-tunnel"
 TIMEOUT = 1
@@ -133,92 +126,6 @@ UDP_HEADER_SIZE = 8
 # The iOS device uses an MTU of 1500, so we'll have to increase the default QUIC MTU
 IOS_DEVICE_MTU_SIZE = 1500
 packet_builder.PACKET_MAX_SIZE = IOS_DEVICE_MTU_SIZE - IPV6_HEADER_SIZE - UDP_HEADER_SIZE
-
-
-class PairingDataComponentType(OpenIntEnum):
-    METHOD = 0x00
-    IDENTIFIER = 0x01
-    SALT = 0x02
-    PUBLIC_KEY = 0x03
-    PROOF = 0x04
-    ENCRYPTED_DATA = 0x05
-    STATE = 0x06
-    ERROR = 0x07
-    RETRY_DELAY = 0x08
-    CERTIFICATE = 0x09
-    SIGNATURE = 0x0A
-    PERMISSIONS = 0x0B
-    FRAGMENT_DATA = 0x0C
-    FRAGMENT_LAST = 0x0D
-    SESSION_ID = 0x0E
-    TTL = 0x0F
-    EXTRA_DATA = 0x10
-    INFO = 0x11
-    ACL = 0x12
-    FLAGS = 0x13
-    VALIDATION_DATA = 0x14
-    MFI_AUTH_TOKEN = 0x15
-    MFI_PRODUCT_TYPE = 0x16
-    SERIAL_NUMBER = 0x17
-    MFI_AUTH_TOKEN_UUID = 0x18
-    APP_FLAGS = 0x19
-    OWNERSHIP_PROOF = 0x1A
-    SETUP_CODE_TYPE = 0x1B
-    PRODUCTION_DATA = 0x1C
-    APP_INFO = 0x1D
-    SEPARATOR = 0xFF
-
-
-@dataclasses.dataclass
-class PairingDataComponentTLV8(BinaryStruct):
-    """One TLV8 item: 1-byte type, 1-byte length, ``length`` bytes of data."""
-
-    type: Annotated[PairingDataComponentType, u8]
-    data: Annotated[bytes, Prefixed(U8, GREEDY_BYTES)]
-
-
-class PairingDataComponentTLVBuf:
-    """A buffer of consecutive TLV8 items."""
-
-    @staticmethod
-    def parse(data: BytesLike) -> list[PairingDataComponentTLV8]:
-        """Parse as many complete items as possible; an incomplete trailing item is ignored."""
-        reader = ByteReader(data)
-        result: list[PairingDataComponentTLV8] = []
-        with contextlib.suppress(TruncatedDataError):
-            while reader.remaining:
-                result.append(PairingDataComponentTLV8.read(reader))
-        return result
-
-    @staticmethod
-    def build(items: list[PairingDataComponentTLV8]) -> bytes:
-        return b"".join(item.build() for item in items)
-
-
-# Values of the ERROR component, as CoreUtils' pair-setup maps them to/from its OSStatus codes (noted per value).
-# HomeKit's published kTLVError_* table only agrees up to BACKOFF.
-class PairingErrorCode(OpenIntEnum):
-    UNKNOWN = 0x01  # kUnknownErr
-    AUTHENTICATION = 0x02  # kAuthenticationErr
-    BACKOFF = 0x03  # kBackoffErr, sent along with RETRY_DELAY
-    UNKNOWN_PEER = 0x04  # kNotFoundErr
-    MAX_PEERS = 0x05  # kNoSpaceErr
-    MAX_TRIES = 0x06  # kCountErr, pair-setup disabled after too many attempts
-    PERMISSION = 0x07  # kPermissionErr
-    OWNERSHIP_FAILURE = 0x08  # kOwnershipFailureErr
-    ACCESS = 0x09  # kAccessErr
-    UNSUPPORTED = 0x0A  # kUnsupportedErr
-
-
-def _describe_pairing_error(tlv: dict[int, bytes]) -> str:
-    """Describe the ERROR component of a decoded pairing TLV."""
-    code = PairingErrorCode(ByteReader(tlv[PairingDataComponentType.ERROR]).read(1)[0])
-    message = f"The device rejected pairing: {code.name}"
-    retry_delay = tlv.get(PairingDataComponentType.RETRY_DELAY)
-    if retry_delay:
-        # little-endian seconds until the device accepts another attempt
-        message += f"; retry in {int.from_bytes(retry_delay, 'little')} seconds."
-    return message
 
 
 class PairConsentResult(NamedTuple):
@@ -481,11 +388,17 @@ class RemotePairingQuicTunnel(RemotePairingTunnel, QuicConnectionProtocol):
         self._keep_alive_task = asyncio.create_task(self.keep_alive_task())
 
     async def stop_tunnel(self) -> None:
-        assert self._keep_alive_task is not None
-        self._keep_alive_task.cancel()
-        with suppress(CancelledError):
-            await self._keep_alive_task
-        await super().stop_tunnel()
+        try:
+            # None for a tunnel that is stopped before it finished starting.
+            if self._keep_alive_task is not None:
+                self._keep_alive_task.cancel()
+                # The task may have already ended with the error that took the connection down (a
+                # ping left unanswered by a device that vanished); it must not keep the tun device
+                # open.
+                with suppress(CancelledError, Exception):
+                    await self._keep_alive_task
+        finally:
+            await super().stop_tunnel()
 
     def quic_event_received(self, event: QuicEvent) -> None:
         if isinstance(event, ConnectionTerminated):
@@ -632,6 +545,38 @@ class StartTcpTunnel(ABC):
     def start_tcp_tunnel(self) -> AbstractAsyncContextManager[TunnelResult]:
         pass
 
+    @abstractmethod
+    async def close(self) -> None:
+        pass
+
+    @asynccontextmanager
+    async def _established(
+        self, tunnel: RemotePairingTcpTunnel, auxiliary_metadata: dict[str, dict[str, Any]]
+    ) -> AsyncGenerator[TunnelResult, None]:
+        """Establish ``tunnel`` over its connected stream and keep it up for the body."""
+        try:
+            handshake_response = await tunnel.request_tunnel_establish()
+            await tunnel.start_tunnel(
+                handshake_response["clientParameters"]["address"],
+                handshake_response["clientParameters"]["mtu"],
+                interface_name=f"{DEFAULT_INTERFACE_NAME}-{self.remote_identifier}",
+            )
+        except BaseException:
+            with suppress(Exception):
+                await tunnel.stop_tunnel()
+            raise
+        try:
+            yield TunnelResult(
+                tunnel.tun.name,
+                handshake_response["serverAddress"],
+                handshake_response["serverRSDPort"],
+                TunnelProtocol.TCP,
+                tunnel,
+                auxiliary_metadata,
+            )
+        finally:
+            await tunnel.stop_tunnel()
+
 
 class RemotePairingProtocol(StartTcpTunnel):
     WIRE_PROTOCOL_VERSION = 19
@@ -645,7 +590,7 @@ class RemotePairingProtocol(StartTcpTunnel):
         self.x25519_private_key = X25519PrivateKey.generate()
         self.ed25519_private_key = Ed25519PrivateKey.generate()
         self.identifier = generate_host_id()
-        self.srp_context = None
+        self.srp_context: Optional[SrpClient] = None
         self.encryption_key = None
         self.signature = None
         self.peer_alt_irk: Optional[bytes] = None
@@ -746,6 +691,7 @@ class RemotePairingProtocol(StartTcpTunnel):
         port = parameters["port"]
 
         self.logger.debug(f"Connecting to {host}:{port}")
+        established = False
         try:
             async with aioquic_connect(
                 host,
@@ -757,12 +703,15 @@ class RemotePairingProtocol(StartTcpTunnel):
                 client = cast(RemotePairingQuicTunnel, client)
                 await client.wait_connected()
                 handshake_response = await client.request_tunnel_establish()
-                await client.start_tunnel(
-                    handshake_response["clientParameters"]["address"],
-                    handshake_response["clientParameters"]["mtu"],
-                    interface_name=f"{DEFAULT_INTERFACE_NAME}-{self.remote_identifier}",
-                )
                 try:
+                    # Inside the try: a start that is cancelled midway has already created the tun
+                    # device.
+                    await client.start_tunnel(
+                        handshake_response["clientParameters"]["address"],
+                        handshake_response["clientParameters"]["mtu"],
+                        interface_name=f"{DEFAULT_INTERFACE_NAME}-{self.remote_identifier}",
+                    )
+                    established = True
                     yield TunnelResult(
                         client.tun.name,
                         handshake_response["serverAddress"],
@@ -774,6 +723,9 @@ class RemotePairingProtocol(StartTcpTunnel):
                 finally:
                     await client.stop_tunnel()
         except ConnectionError as e:
+            if established:
+                # A tunnel that was up and then dropped is a disconnect, not a missing protocol.
+                raise
             raise QuicProtocolNotSupportedError(
                 "iOS 18.2+ removed QUIC tunnel support. Use a TCP tunnel instead (requires Python 3.13+)."
             ) from e
@@ -819,29 +771,8 @@ class RemotePairingProtocol(StartTcpTunnel):
             sock.close()
             raise
         tunnel = RemotePairingTcpTunnel(reader, writer)
-        try:
-            handshake_response = await tunnel.request_tunnel_establish()
-            await tunnel.start_tunnel(
-                handshake_response["clientParameters"]["address"],
-                handshake_response["clientParameters"]["mtu"],
-                interface_name=f"{DEFAULT_INTERFACE_NAME}-{self.remote_identifier}",
-            )
-        except Exception:
-            with suppress(Exception):
-                await tunnel.stop_tunnel()
-            raise
-
-        try:
-            yield TunnelResult(
-                tunnel.tun.name,
-                handshake_response["serverAddress"],
-                handshake_response["serverRSDPort"],
-                TunnelProtocol.TCP,
-                tunnel,
-                self.auxiliary_metadata,
-            )
-        finally:
-            await tunnel.stop_tunnel()
+        async with self._established(tunnel, self.auxiliary_metadata) as result:
+            yield result
 
     def save_pair_record(self) -> None:
         pair_record: dict[str, Any] = {
@@ -928,7 +859,7 @@ class RemotePairingProtocol(StartTcpTunnel):
         data = self.decode_tlv(PairingDataComponentTLVBuf.parse(pairing_data))
         if PairingDataComponentType.ERROR in data:
             # e.g. BACKOFF, sent without PUBLIC_KEY and SALT
-            raise PairingError(_describe_pairing_error(data))
+            raise PairingError(describe_pairing_error(data))
 
         # input() holds up the loop, so a cancellation would only be seen once it returns.
         with sigint_handler(signal.default_int_handler):
@@ -940,17 +871,15 @@ class RemotePairingProtocol(StartTcpTunnel):
     def _init_srp_context(self, pairing_consent_result: PairConsentResult) -> None:
         # Receive server public and salt and process them.
         pin = pairing_consent_result.pin or "000000"
-        client_session: Any = SRPClientSession(
-            SRPContext("Pair-Setup", password=pin, prime=PRIME_3072, generator=PRIME_3072_GEN, hash_func=hashlib.sha512)
-        )
-        client_session.process(pairing_consent_result.public_key.hex(), pairing_consent_result.salt.hex())
+        client_session = SrpClient(pin)
+        client_session.process(pairing_consent_result.public_key, pairing_consent_result.salt)
         self.srp_context = client_session
-        self.encryption_key = binascii.unhexlify(self.srp_context.key)
+        self.encryption_key = client_session.key
 
     async def _verify_proof(self) -> None:
         assert self.srp_context is not None
-        client_public = binascii.unhexlify(self.srp_context.public)
-        client_session_key_proof = binascii.unhexlify(self.srp_context.key_proof)
+        client_public = self.srp_context.public
+        client_session_key_proof = self.srp_context.proof
 
         tlv = PairingDataComponentTLVBuf.build([
             PairingDataComponentTLV8(PairingDataComponentType.STATE, b"\x03"),
@@ -966,7 +895,7 @@ class RemotePairingProtocol(StartTcpTunnel):
             "startNewSession": False,
         })
         data = self.decode_tlv(PairingDataComponentTLVBuf.parse(response))
-        assert self.srp_context.verify_proof(data[PairingDataComponentType.PROOF].hex().encode())
+        assert self.srp_context.verify_server_proof(data[PairingDataComponentType.PROOF])
 
     async def _save_pair_record_on_peer(self) -> list[Any]:
         assert self.encryption_key is not None
@@ -1298,17 +1227,26 @@ class CoreDeviceTunnelService(RemotePairingProtocol, RemoteService):
 
 
 class RemotePairingTunnelService(RemotePairingProtocol):
-    def __init__(self, remote_identifier: str, hostname: str, port: int) -> None:
+    def __init__(
+        self, remote_identifier: str, hostname: str, port: int, connect_timeout: Optional[float] = None
+    ) -> None:
+        """``connect_timeout`` bounds opening the TCP connection, in seconds (``TIMEOUT`` when ``None``).
+        Raise it for a device reached over a slower link than the local network, such as a VPN."""
         RemotePairingProtocol.__init__(self)
         self._remote_identifier = remote_identifier
         self.hostname = hostname
         self.port = port
+        self.connect_timeout = connect_timeout
         self._reader: Optional[StreamReader] = None
         self._writer: Optional[StreamWriter] = None
 
     @property
     def remote_identifier(self) -> str:
         return self._remote_identifier
+
+    @property
+    def _connect_timeout(self) -> float:
+        return TIMEOUT if self.connect_timeout is None else self.connect_timeout
 
     @property
     def reader(self) -> StreamReader:
@@ -1333,7 +1271,7 @@ class RemotePairingTunnelService(RemotePairingProtocol):
     async def connect(self, autopair: bool = True) -> None:
         connect_task = asyncio.create_task(asyncio.open_connection(self.hostname, self.port))
         try:
-            self._reader, self._writer = await asyncio.wait_for(connect_task, timeout=TIMEOUT)
+            self._reader, self._writer = await asyncio.wait_for(connect_task, timeout=self._connect_timeout)
         except BaseException:
             if not connect_task.done():
                 connect_task.cancel()
@@ -1347,7 +1285,7 @@ class RemotePairingTunnelService(RemotePairingProtocol):
             if not await self._validate_pairing():
                 raise ConnectionTerminatedError()
             self._init_client_server_main_encryption_keys()
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 
@@ -1396,9 +1334,18 @@ class RemotePairingTunnelService(RemotePairingProtocol):
 
 
 class RemotePairingManualPairingService(RemotePairingTunnelService):
-    async def connect(self, autopair: bool = True) -> None:
+    async def open_stream(self) -> None:
+        """Open the TCP connection to the pairing port; `connect()` reuses it.
+
+        Callers that know several addresses for a device open each in turn and fall back on the
+        `OSError`/`asyncio.TimeoutError` this raises, before any pairing exchange has started.
+        """
         fut = asyncio.open_connection(self.hostname, self.port)
-        self._reader, self._writer = await asyncio.wait_for(fut, timeout=TIMEOUT)
+        self._reader, self._writer = await asyncio.wait_for(fut, timeout=self._connect_timeout)
+
+    async def connect(self, autopair: bool = True) -> None:
+        if self._writer is None:
+            await self.open_stream()
         await RemotePairingProtocol.connect(self, autopair=autopair)
 
 
@@ -1466,27 +1413,9 @@ class CoreDeviceTunnelProxy(StartTcpTunnel):
     async def start_tcp_tunnel(self) -> AsyncGenerator["TunnelResult", None]:
         assert self._service is not None, "service must be connected first"
         tunnel = RemotePairingTcpTunnel(service=self._service)
-        try:
-            handshake_response = await tunnel.request_tunnel_establish()
-            await tunnel.start_tunnel(
-                handshake_response["clientParameters"]["address"],
-                handshake_response["clientParameters"]["mtu"],
-                interface_name=f"{DEFAULT_INTERFACE_NAME}-{self.remote_identifier}",
-            )
-        except Exception:
-            with suppress(Exception):
-                await tunnel.stop_tunnel()
-            raise
-        try:
-            yield TunnelResult(
-                tunnel.tun.name,
-                handshake_response["serverAddress"],
-                handshake_response["serverRSDPort"],
-                TunnelProtocol.TCP,
-                tunnel,
-            )
-        finally:
-            await tunnel.stop_tunnel()
+        # no pairing handshake on this path, so the device gave no auxiliary metadata
+        async with self._established(tunnel, {}) as result:
+            yield result
 
     async def close(self) -> None:
         await self._service.close()
@@ -1503,28 +1432,36 @@ async def create_core_device_tunnel_service_using_rsd(
         await service.close()
         service = CoreDeviceTunnelService(rsd)
         await service.connect(autopair=autopair)
-    except Exception:
+    except BaseException:
         await service.close()
         raise
     return service
 
 
 async def create_core_device_tunnel_service_using_remotepairing(
-    remote_identifier: str, hostname: str, port: int, autopair: bool = True
+    remote_identifier: str,
+    hostname: str,
+    port: int,
+    autopair: bool = True,
+    connect_timeout: Optional[float] = None,
 ) -> RemotePairingTunnelService:
-    service = RemotePairingTunnelService(remote_identifier, hostname, port)
+    service = RemotePairingTunnelService(remote_identifier, hostname, port, connect_timeout=connect_timeout)
     try:
         await service.connect(autopair=autopair)
-    except Exception:
+    except BaseException:
         await service.close()
         raise
     return service
 
 
 async def create_core_device_service_using_remotepairing_manual_pairing(
-    remote_identifier: str, hostname: str, port: int, autopair: bool = True
+    remote_identifier: str,
+    hostname: str,
+    port: int,
+    autopair: bool = True,
+    connect_timeout: Optional[float] = None,
 ) -> RemotePairingTunnelService:
-    service = RemotePairingManualPairingService(remote_identifier, hostname, port)
+    service = RemotePairingManualPairingService(remote_identifier, hostname, port, connect_timeout=connect_timeout)
     await service.connect(autopair=autopair)
     return service
 
@@ -1658,12 +1595,15 @@ async def get_remote_pairing_tunnel_services(
     bonjour_timeout: float = DEFAULT_BONJOUR_TIMEOUT,
     udid: Optional[str] = None,
     excluded_identifiers: Collection[str] = (),
+    first_address_only: bool = False,
 ) -> list[RemotePairingTunnelService]:
     """Connect to the paired devices advertising RemotePairing over bonjour.
 
     Each answer is matched to its pair record by ``authTag`` before anything is sent, so only devices
     we are paired with are contacted, each with its own record. ``udid`` narrows the result to one
-    device; ``excluded_identifiers`` skips devices the caller already serves.
+    device; ``excluded_identifiers`` skips devices the caller already serves. A device is connected
+    at every address it advertises (tunneld keeps a tunnel per address), unless
+    ``first_address_only`` stops at the first one that connects, for a caller that needs just one.
     """
     alt_irks: dict[str, bytes] = {}
     for identifier, path, pair_record in iter_remote_pair_records_by_identifier():
@@ -1704,6 +1644,9 @@ async def get_remote_pairing_tunnel_services(
                     logger.debug(
                         "Skipping remote pairing service %s@%s:%s: %r", identifier, address.full_ip, answer.port, e
                     )
+                    continue
+                if first_address_only:
+                    break
             if udid is not None and result:
                 break
     finally:
@@ -1720,7 +1663,7 @@ SRP_PUBLIC_KEY_SIZE = 384
 # TLV component data is length-prefixed with a single byte
 TLV_MAX_FRAGMENT_SIZE = 0xFF
 
-PinCallback = Callable[[str], Union[None, Awaitable[None]]]
+PinCallback = Callable[[str], Optional[Awaitable[None]]]
 
 
 @dataclasses.dataclass
@@ -1883,18 +1826,13 @@ class PairableHost:
         salt = bytearray(secrets.token_bytes(16))
         salt[0] |= 0x80  # keep a stable 16-byte / even-hex representation
         salt = bytes(salt)
-        salt_hex = salt.hex()
 
         pin = f"{secrets.randbelow(1_000_000):06d}"
-        context: Any = SRPContext(
-            SRP_USERNAME, password=pin, prime=PRIME_3072, generator=PRIME_3072_GEN, hash_func=hashlib.sha512
-        )
-        verifier = hex_from(context.get_common_password_verifier(context.get_common_password_hash(int(salt_hex, 16))))
 
         # B is computed from a fresh random server private; regenerate on the rare short value
         while True:
-            srp_server: Any = SRPServerSession(context, verifier)
-            server_public = binascii.unhexlify(srp_server.public)
+            srp_server = SrpServer(pin, salt, username=SRP_USERNAME)
+            server_public = srp_server.public
             if len(server_public) == SRP_PUBLIC_KEY_SIZE:
                 break
 
@@ -1918,10 +1856,8 @@ class PairableHost:
         if not client_public or not client_proof:
             raise PairingError("The device's pairing reply is missing its public key or proof.")
 
-        srp_server.process(client_public.hex(), salt_hex)
-        # srptools compares against value_encode() output (a hex *bytes* object), so the proof
-        # must be passed as hexlify() bytes rather than a str.
-        if not srp_server.verify_proof(binascii.hexlify(client_proof)):
+        srp_server.process(client_public)
+        if not srp_server.verify_client_proof(client_proof):
             self.logger.warning("SRP client proof verification failed (wrong PIN?)")
             await self._send_pairing_data(
                 PairingDataComponentTLVBuf.build([
@@ -1931,14 +1867,14 @@ class PairableHost:
             )
             raise PairingError("Pairing failed: the PIN did not match.")
 
-        session_key = binascii.unhexlify(srp_server.key)
+        session_key = srp_server.key
 
         # M4: send server proof
         self.logger.debug("Sending pair-setup M4 (server proof)")
         await self._send_pairing_data(
             PairingDataComponentTLVBuf.build([
                 PairingDataComponentTLV8(PairingDataComponentType.STATE, b"\x04"),
-                PairingDataComponentTLV8(PairingDataComponentType.PROOF, binascii.unhexlify(srp_server.key_proof_hash)),
+                PairingDataComponentTLV8(PairingDataComponentType.PROOF, srp_server.proof),
             ])
         )
 
@@ -2059,7 +1995,7 @@ class PairableHost:
     @staticmethod
     def _ensure_no_error(tlv: dict[int, bytes]) -> None:
         if PairingDataComponentType.ERROR in tlv:
-            raise PairingError(_describe_pairing_error(tlv))
+            raise PairingError(describe_pairing_error(tlv))
 
     @staticmethod
     def decode_tlv(tlv_list: list[PairingDataComponentTLV8]) -> dict[int, bytes]:
@@ -2142,7 +2078,7 @@ async def serve_pairable_host(
     ed25519_private_key: Optional[Ed25519PrivateKey] = None,
     timeout: Optional[float] = None,
     heartbeat_interval: float = 15.0,
-    waiting_callback: Optional[Callable[[float], Union[None, Awaitable[None]]]] = None,
+    waiting_callback: Optional[Callable[[float], Optional[Awaitable[None]]]] = None,
 ) -> PairableHostResult:
     """
     Advertise a ``_remotepairing-pairable-host._tcp`` service and accept a single

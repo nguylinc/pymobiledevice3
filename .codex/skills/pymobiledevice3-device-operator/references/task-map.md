@@ -21,7 +21,11 @@ Explicit tunnel setup is rarely needed: on iOS 17.4+, commands that require an R
 
 - `afc`: media-domain shell, pull, push, ls, rm.
 - `apps`: list/query/install/uninstall apps and work with app AFC/container helpers.
-- `crash`: browse, pull, clear, watch crash reports and sysdiagnose artifacts.
+- `crash`: browse, pull, parse, clear, watch crash reports and sysdiagnose artifacts. `parse`/`parse-latest` name the
+  user frames of a panic from the device's Xcode device support, and its kernel frames given `--kernelcache`
+  (plus `--kernel-signatures` for function names); `-p NAME/PID` (repeatable) or `--all` list every thread of
+  further processes of the panic.
+- `mobilesync`: dump, add, modify or delete contacts, calendars, Safari bookmarks and mail accounts without a backup.
 - Services to inspect when extending: `services/afc.py`, `services/house_arrest.py`, `services/installation_proxy.py`, `services/crash_reports.py`.
 
 Use these for browsing files, copying artifacts, or handling app containers.
@@ -73,10 +77,10 @@ Use WebInspector for Safari/WebView automation and WDA for device UI automation.
   list, auto-install a DDI from unpacked Restore assets, personalization identifiers,
   nonce inspection/rolling, uninstall.
 - `developer dvt`: screenshot, sysmon, process control, oslog, device info, netstat, HAR, energy, location simulation, xcuitest, profiling. For a development-signed app only: `vm-regions PID`, `dyld-metrics PID` (launch timing and image counts), `memgraph PID OUT` (leaks; launch with `--env MallocStackLogging=1` for allocation backtraces) and `allocations BUNDLE_ID` (heap summary, or `--events` for every event with backtraces; relaunches the app). `core-profile-session stackshot` prints the call stacks of all threads of all processes (`--process PID/NAME` for one, `--json` for the raw stackshot), symbolicated when `developer fetch-symbols download` was run for the device. Kernel frames need `--kernelcache` (of the firmware the device runs) plus `--kernel-signatures` (blacktop/symbolicator `kernel` directory), and `ipsw` installed. `core-profile-session parse-live` traces live, strace-like: narrow it with `--fs` (syscalls that take a path), `--net`, `--proc`, `--io`, `--mem`, `--signal`, `--cred`, `--sync`, `--mach`, `--dyld`, `--xpc`, `--dispatch`, `--runloop` (groups add up; `events` with the same options lists what is captured), `-s SYSCALL` or `-e TRACE_CODE_NAME` (`events TEXT` finds the name), and `--process NAME`; `--json` prints one JSON object per trace; unfiltered output falls behind the device on any tunnel.
-- `developer core-device`: file/process/app/device-info operations through CoreDevice flows; `launch-application --console` prints the app's stdout/stderr; `write-file` / `stat` / `rename` / `remove-file` / `create-directory` / `create-symlink` edit a file-service domain and `watch` streams its file changes (iOS 27+).
+- `developer core-device`: file/process/app/device-info operations through CoreDevice flows; `launch-application --console` prints the app's stdout/stderr; `write-file` / `stat` / `rename` / `remove-file` / `create-directory` / `create-symlink` edit a file-service domain and `watch` streams its file changes (iOS 27+). `hid` presses buttons and touches the screen without a media stream: `tap X Y` and `drag X1 Y1 X2 Y2` take fractions of the screen (0..1), `--edge bottom` makes a drag a system edge gesture, `--second` adds a second finger. Prefer these to `universal-hid-service` touches, which run a mirroring session per command; that one is for more fingers, pointer swipes, `session` scripts and `type`/`key`.
 - `developer debugserver`: debugserver launch and LLDB bridging.
 - `developer fetch-symbols`: symbol acquisition; `download` keeps symbols it already downloaded unless given `--force`.
-- `developer accessibility`: audits, settings, notifications, item listing.
+- `developer accessibility`: audits, settings, notifications, item listing, element attributes.
 - `developer simulate-location`: DVT-based location simulation.
 - `developer arbitration`: device arbitration (check-in/check-out for exclusive use).
 - `developer shell`: IPython shell connected to a named developer service (exploration/R&D).

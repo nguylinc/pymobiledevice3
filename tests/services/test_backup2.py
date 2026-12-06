@@ -6,18 +6,22 @@ import sqlite3
 import struct
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from ssl import SSLEOFError
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+from cryptography.hazmat.primitives.keywrap import InvalidUnwrap
 
 from pymobiledevice3.exceptions import (
     BackupFilterPasswordRequiredError,
     ConnectionFailedError,
     ConnectionTerminatedError,
+    InvalidBackupError,
+    InvalidBackupPasswordError,
     NotEnoughDiskSpaceError,
+    PyMobileDevice3Exception,
 )
 from pymobiledevice3.lockdown import LockdownClient
 from pymobiledevice3.service_connection import ServiceConnection
@@ -33,6 +37,7 @@ from pymobiledevice3.services.mobilebackup2 import (
     NP_LOCAL_AUTH_DISMISSED,
     NP_LOCAL_AUTH_PRESENTED,
     NP_SYNC_CANCEL_REQUEST,
+    RESTORE_APPLICATIONS_PATH,
     BackupFile,
     Mobilebackup2Service,
 )
@@ -84,8 +89,82 @@ async def test_backup(lockdown: LockdownClient, tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_encrypted_backup(lockdown: LockdownClient, tmp_path: Path) -> None:
     await change_password(lockdown, new=PASSWORD)
-    await backup(lockdown, tmp_path)
-    await change_password(lockdown, old=PASSWORD)
+    try:
+        await backup(lockdown, tmp_path)
+    finally:
+        await change_password(lockdown, old=PASSWORD)
+
+    async with Mobilebackup2Service(lockdown) as service:
+        assert "encrypted=1" in await service.info(backup_directory=tmp_path, password=PASSWORD)
+    async with Mobilebackup2Service(lockdown) as service:
+        assert "HomeDomain" in await service.list(backup_directory=tmp_path, password=PASSWORD)
+    async with Mobilebackup2Service(lockdown) as service:
+        with pytest.raises(InvalidBackupPasswordError):
+            await service.info(backup_directory=tmp_path, password=PASSWORD + "x")
+
+
+def _write_backup_metadata(device_directory: Path, encrypted: bool) -> None:
+    device_directory.mkdir(parents=True)
+    manifest = {"IsEncrypted": encrypted, "ManifestKey": b"wrapped", "BackupKeyBag": b"keybag"}
+    (device_directory / "Manifest.plist").write_bytes(plistlib.dumps(manifest))
+    (device_directory / "Manifest.db").write_bytes(b"ciphertext")
+    (device_directory / "Info.plist").write_bytes(b"info")
+    (device_directory / "Status.plist").write_bytes(b"status")
+    (device_directory / "ab").mkdir()
+
+
+@pytest.mark.parametrize("encrypted,password", [(False, PASSWORD), (True, ""), (False, "")])
+def test_manifest_readable_backup_is_the_backup_itself_without_decryption(
+    tmp_path: Path, encrypted: bool, password: str
+) -> None:
+    _write_backup_metadata(tmp_path / "udid", encrypted)
+
+    with Mobilebackup2Service._manifest_readable_backup(tmp_path, "udid", password) as readable:
+        assert readable == tmp_path
+
+
+def test_manifest_readable_backup_decrypts_manifest_into_temporary_copy(monkeypatch, tmp_path: Path) -> None:
+    device_directory = tmp_path / "udid"
+    _write_backup_metadata(device_directory, encrypted=True)
+
+    def decrypt(source: Path, password: str, destination: Path) -> bytes:
+        assert (source, password) == (device_directory, PASSWORD)
+        destination.write_bytes(b"plaintext")
+        return b"key"
+
+    monkeypatch.setattr(Mobilebackup2Service, "_decrypt_backup_manifest_db", staticmethod(decrypt))
+
+    with Mobilebackup2Service._manifest_readable_backup(tmp_path, "udid", PASSWORD) as readable:
+        assert readable != tmp_path
+        assert sorted(path.name for path in (readable / "udid").iterdir()) == [
+            "Info.plist",
+            "Manifest.db",
+            "Manifest.plist",
+            "Status.plist",
+        ]
+        assert (readable / "udid" / "Manifest.db").read_bytes() == b"plaintext"
+        assert plistlib.loads((readable / "udid" / "Manifest.plist").read_bytes()) == {
+            "IsEncrypted": False,
+            "BackupKeyBag": b"keybag",
+        }
+        assert (readable / "udid" / "Info.plist").read_bytes() == b"info"
+
+    assert not readable.exists()
+    assert (device_directory / "Manifest.db").read_bytes() == b"ciphertext"
+    assert plistlib.loads((device_directory / "Manifest.plist").read_bytes())["IsEncrypted"] is True
+
+
+def test_manifest_readable_backup_rejects_wrong_password(monkeypatch, tmp_path: Path) -> None:
+    _write_backup_metadata(tmp_path / "udid", encrypted=True)
+    monkeypatch.setattr(
+        Mobilebackup2Service, "_decrypt_backup_manifest_db", staticmethod(Mock(side_effect=InvalidUnwrap()))
+    )
+
+    with (
+        pytest.raises(InvalidBackupPasswordError),
+        Mobilebackup2Service._manifest_readable_backup(tmp_path, "udid", PASSWORD),
+    ):
+        pass
 
 
 def test_resolve_backup_selection_sms() -> None:
@@ -207,6 +286,57 @@ async def test_observe_backup_notifications_registers_passcode_and_backup_notifi
     notification_proxy.notify_register_dispatch.assert_has_awaits([
         call(notification) for notification in BACKUP_OBSERVED_NOTIFICATIONS
     ])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_set_cloud_backup_sends_enable_cloud_backup(tmp_path: Path, enabled: bool) -> None:
+    service = AsyncMock()
+    service.recv_plist = AsyncMock(return_value=["DLMessageProcessMessage", {"ErrorCode": 0}])
+    device_link = DeviceLink(service, tmp_path)
+
+    @asynccontextmanager
+    async def fake_device_link(_backup_directory: Path):
+        yield device_link
+
+    backup = object.__new__(Mobilebackup2Service)
+    backup.lockdown = Mock(udid="UDID")
+    backup.device_link = fake_device_link  # pyright: ignore[reportAttributeAccessIssue]
+    await backup.set_cloud_backup(enabled)
+
+    service.send_plist.assert_awaited_once_with([
+        "DLMessageProcessMessage",
+        {"MessageName": "EnableCloudBackup", "TargetIdentifier": "UDID", "CloudBackupState": enabled},
+    ])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_request_exists", [True, False])
+async def test_request_app_reinstall_removes_stale_request_when_skipping_apps(stale_request_exists: bool) -> None:
+    """The device never deletes the request, so a skipped-apps restore must not inherit an earlier one."""
+    afc = AsyncMock()
+    afc.exists = AsyncMock(return_value=stale_request_exists)
+
+    await Mobilebackup2Service._request_app_reinstall(afc, None)
+
+    afc.exists.assert_awaited_once_with(RESTORE_APPLICATIONS_PATH)
+    if stale_request_exists:
+        afc.rm_single.assert_awaited_once_with(RESTORE_APPLICATIONS_PATH)
+    else:
+        afc.rm_single.assert_not_awaited()
+    afc.set_file_contents.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_request_app_reinstall_writes_backup_applications() -> None:
+    afc = AsyncMock()
+    applications = {"com.example.app": {"iTunesMetadata": b"metadata"}}
+
+    await Mobilebackup2Service._request_app_reinstall(afc, applications)
+
+    afc.makedirs.assert_awaited_once_with("/iTunesRestore")
+    afc.set_file_contents.assert_awaited_once_with(RESTORE_APPLICATIONS_PATH, plistlib.dumps(applications))
+    afc.rm_single.assert_not_awaited()
 
 
 def test_log_backup_notification_surfaces_passcode_prompt_to_operator() -> None:
@@ -441,6 +571,52 @@ async def test_device_link_dl_loop_insufficient_disk_space_without_derivation(tm
 
     assert str(response) in str(excinfo.value)
     assert "counts every hardlink and clone at full size" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_device_link_dl_loop_reports_invalid_backup(tmp_path: Path) -> None:
+    """MBErrorDomain/205 says what is wrong with the backup directory instead of asking for a report."""
+    service = AsyncMock()
+    service.recv_plist = AsyncMock(
+        side_effect=[
+            [
+                "DLMessageProcessMessage",
+                {
+                    "ErrorCode": 205,
+                    "ErrorDescription": "Manifest references files not in backup (MBErrorDomain/205)",
+                    "MessageName": "Response",
+                },
+            ]
+        ]
+    )
+    device_link = DeviceLink(service, tmp_path)
+
+    with pytest.raises(InvalidBackupError) as excinfo:
+        await device_link.dl_loop()
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        f"Device rejected the backup under {tmp_path.resolve()}: "
+        "Manifest references files not in backup (MBErrorDomain/205). "
+    )
+    assert "`--full`" in message
+    assert "Please report it" not in message
+
+
+@pytest.mark.asyncio
+async def test_device_link_dl_loop_unknown_error_asks_to_be_reported(tmp_path: Path) -> None:
+    """An error code with no dedicated handling stays loud: the raw response plus a report request."""
+    service = AsyncMock()
+    response = {"ErrorCode": 999, "ErrorDescription": "Something new (MBErrorDomain/999)"}
+    service.recv_plist = AsyncMock(side_effect=[["DLMessageProcessMessage", response]])
+    device_link = DeviceLink(service, tmp_path)
+
+    with pytest.raises(PyMobileDevice3Exception) as excinfo:
+        await device_link.dl_loop()
+
+    assert type(excinfo.value) is PyMobileDevice3Exception
+    assert str(response) in str(excinfo.value)
+    assert "Please report it" in str(excinfo.value)
 
 
 @pytest.mark.asyncio

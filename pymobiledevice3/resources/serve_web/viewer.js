@@ -533,7 +533,9 @@ const ORIENTATION_DEGREES = {
     landscapeRight: 90,
 };
 async function postRotate(direction) {
-    setVisualRotation(visualRotation + (direction === 'left' ? -90 : 90));
+    // With displayRotation the server reports the resulting orientation itself (framing type 4).
+    const serverDriven = displayRotation !== null;
+    if (!serverDriven) setVisualRotation(visualRotation + (direction === 'left' ? -90 : 90));
     try {
         const r = await fetch('/rotate', {
             method: 'POST',
@@ -543,7 +545,7 @@ async function postRotate(direction) {
         if (!r.ok) { log('rotate HTTP ' + r.status); return; }
         const j = await r.json();
         const target = ORIENTATION_DEGREES[j.currentDeviceOrientation];
-        if (typeof target === 'number') setVisualRotation(target);
+        if (!serverDriven && typeof target === 'number') setVisualRotation(target);
         log('rotate: ' + j.currentDeviceOrientation);
     } catch (e) { log('rotate err: ' + (e.message || e)); }
 }
@@ -832,6 +834,7 @@ async function fetchCodecWithRetry() {
             const info = await resp.json();
             if (!info.codec || !info.description) { lastErr = 'incomplete codec info (params not yet seen)'; continue; }
             const description = Uint8Array.from(atob(info.description), c => c.charCodeAt(0));
+            setDisplaySize(info.display);
             return { codec: info.codec.trim(), description };
         } catch (e) {
             lastErr = e.message || String(e);
@@ -876,6 +879,38 @@ let lastFrameLandscape = null;
 const _detCanvas = document.createElement('canvas');
 const _detCtx = _detCanvas.getContext('2d', {willReadFrequently: true});
 let _cropSrcW = 0, _cropSrcH = 0;   // 0 => draw the full frame (not collapsed)
+// Pixel size of the streamed display ({width, height} from /codec), or null.
+// The encoder pads a frame up to a multiple of 16 without signalling it (a
+// 1398x2034 foldable cover panel arrives as 1408x2048 with black bars right
+// and bottom), and scales a wider display down to the frame's width. Only
+// the content rectangle is drawn, so touches map onto the display itself.
+let displaySize = null;
+// Clockwise degrees that turn the streamed display's frames upright, from the
+// server (its currentOrientation), or null when the server doesn't say. A
+// foldable's inner panel held sideways keeps sending native-portrait frames of
+// a landscape UI (90).
+let displayRotation = null;
+function setDisplaySize(d) {
+    displaySize = (d && d.width > 0 && d.height > 0) ? d : null;
+    displayRotation = (d && typeof d.rotation === 'number') ? d.rotation : null;
+    if (lastFrame) applyDisplayRotation(lastFrame);
+}
+// Turn the canvas by displayRotation -- only while frames come in the
+// display's native orientation: a device that re-renders its buffer in
+// landscape already sends upright frames.
+function applyDisplayRotation(f) {
+    if (displayRotation === null || !displaySize) return;
+    const frameLandscape = f.displayWidth > f.displayHeight;
+    const nativeLandscape = displaySize.width > displaySize.height;
+    const want = frameLandscape === nativeLandscape ? displayRotation : 0;
+    if (want !== visualRotation) setVisualRotation(want);
+}
+function contentSize(fw, fh) {
+    if (!displaySize) return [fw, fh];
+    const scale = Math.min(1, fw / displaySize.width);
+    return [Math.min(fw, Math.round(displaySize.width * scale)),
+            Math.min(fh, Math.round(displaySize.height * scale))];
+}
 let _lockW = 0, _lockH = 0;         // locked canvas footprint (max seen); see window.LOCKCANVAS
 const DET_H = 344;                  // downsample height for detection
 function detectContentCrop(f) {
@@ -913,7 +948,7 @@ function detectContentCrop(f) {
 
 function drawFrame(f) {
     const sideways = Math.abs(visualRotation % 180) === 90;
-    const fw = f.displayWidth, fh = f.displayHeight;
+    const [fw, fh] = contentSize(f.displayWidth, f.displayHeight);
     const targetW = sideways ? fh : fw;
     const targetH = sideways ? fw : fh;
     if (window.LOCKCANVAS) {
@@ -958,7 +993,9 @@ function drawPending() {
     pendingFrame = null;
     if (!f) return;
     const landscape = f.displayWidth > f.displayHeight;
-    if (lastFrameLandscape !== null && landscape !== lastFrameLandscape && visualRotation !== 0) {
+    if (displayRotation !== null) {
+        if (landscape !== lastFrameLandscape) applyDisplayRotation(f);
+    } else if (lastFrameLandscape !== null && landscape !== lastFrameLandscape && visualRotation !== 0) {
         // iOS rerendered the buffer in the new orientation — content is
         // now natively upright, so drop our in-canvas rotation.
         visualRotation = 0;
@@ -982,63 +1019,18 @@ function drawPending() {
     lastFrame = f;
 }
 
-// ----- Offline overlay + auto-recovery: show a banner if frames stop
-// flowing for ~3 s, then nudge the server back to life on a tiered
-// schedule so the viewer resumes "automatically" when the device wakes
-// or its daemon comes back. We sample frameCount once a second; if it
-// hasn't moved for OFFLINE_GRACE_SECS AND the stream has actually
-// started (>=1 drawn frame), reveal the overlay. The moment a new
-// frame lands, hide it again and reset the recovery timers.
-//
-// Recovery ladder, measured in seconds without frames once the
-// overlay is showing:
-//   +PLI_AFTER_SECS -- POST /pli (one RTCP packet, ~100-300 ms IDR)
-//   then every PLI_REPEAT_SECS -- another /pli
-//   +RESTART_AFTER_SECS -- POST /restart (no page reload). The server
-//     preserves the live /stream.bin subscriber across the restart and
-//     emits a type=2 (key-with-reset) IDR onto the existing connection;
-//     the in-page decoder rebuild path picks it up. Crucially we do NOT
-//     location.reload() here -- a reload would resuspend the
-//     AudioContext (browsers require a user gesture to play audio after
-//     navigation) and the user would silently lose sound.
+// ----- Offline overlay: the server says when the device stopped sending
+// anything at all (framing type 5), and when it is back. Frames stopping is
+// NOT that: an unchanged screen makes the device send no frames for as long
+// as it stays unchanged, and the stream resumes by itself. The server also
+// does the recovering (session restart, reconnect), so nothing is asked of it
+// from here.
 const offlineOverlay = document.getElementById('offline-overlay');
-const OFFLINE_GRACE_SECS = 3;
-const PLI_AFTER_SECS = 8;        // first PLI nudge once we've been offline this long
-const PLI_REPEAT_SECS = 6;       // keep pinging while still offline
-const RESTART_AFTER_SECS = 25;   // give up on PLI; full session restart (no reload)
-const RESTART_REPEAT_SECS = 30;  // if still offline after this much more, restart again
-let _lastFc = -1, _stableSec = 0, _nextPliSec = 0, _nextRestartSec = 0;
-setInterval(() => {
-    if (frameCount === 0) {
-        offlineOverlay.classList.add('hidden');
-        _lastFc = 0; _stableSec = 0; _nextPliSec = 0; _nextRestartSec = 0;
-        return;
-    }
-    if (frameCount === _lastFc) {
-        _stableSec += 1;
-        if (_stableSec >= OFFLINE_GRACE_SECS) {
-            offlineOverlay.classList.remove('hidden');
-            if (_stableSec >= RESTART_AFTER_SECS && _stableSec >= _nextRestartSec) {
-                _nextRestartSec = _stableSec + RESTART_REPEAT_SECS;
-                log('auto-recover: /restart (offline ' + _stableSec + 's, no reload — audio stays attached)');
-                fetch('/restart', {method: 'POST', cache: 'no-store'})
-                    .catch(err => log('auto restart err: ' + (err.message || err)));
-            } else if (_stableSec >= PLI_AFTER_SECS && _stableSec >= _nextPliSec) {
-                _nextPliSec = _stableSec + PLI_REPEAT_SECS;
-                log('auto-recover: /pli (offline ' + _stableSec + 's)');
-                fetch('/pli', {method: 'POST', cache: 'no-store'})
-                    .catch(err => log('auto pli err: ' + (err.message || err)));
-            }
-        }
-    } else {
-        if (_stableSec >= OFFLINE_GRACE_SECS) log('stream resumed after ' + _stableSec + 's');
-        _stableSec = 0;
-        _nextPliSec = 0;
-        _nextRestartSec = 0;
-        offlineOverlay.classList.add('hidden');
-    }
-    _lastFc = frameCount;
-}, 1000);
+let deviceDisconnected = false;
+function setDeviceOnline(online) {
+    offlineOverlay.classList.toggle('hidden', online);
+    log(online ? 'device is back' : 'device stopped responding');
+}
 
 // ----- Collapse recovery is SERVER-side, not here.
 // Recovery from the collapse (the device re-emitting a full-res IDR) is driven
@@ -1357,7 +1349,7 @@ async function run() {
     // Shared hvcC decoder config: the `description` (HEVCDecoderConfigurationRecord)
     // selects VideoToolbox's native hvcC path; chunks carry 4-byte-length-prefixed
     // NALUs (the /stream.bin framing) rather than Annex-B start codes.
-    const decoderConfig = { codec, description, optimizeForLatency: true };
+    let decoderConfig = { codec, description, optimizeForLatency: true };
 
     let support;
     try {
@@ -1471,8 +1463,13 @@ async function run() {
     let gotKey = false;
     let sentCount = 0;
     while (true) {
-        const { value, done } = await reader.read();
-        if (done) { log('stream ended'); break; }
+        let value, done;
+        try {
+            ({ value, done } = await reader.read());
+        } catch (e) {
+            log('stream read err: ' + (e.message || e)); return 'ended';
+        }
+        if (done) { log('stream ended'); return 'ended'; }
         const merged = new Uint8Array(buf.length + value.length);
         merged.set(buf); merged.set(value, buf.length);
         buf = merged;
@@ -1489,6 +1486,51 @@ async function run() {
             //       decoder's reference state may be silently stale, so
             //       rebuild before decoding this IDR. (VideoToolbox often
             //       renders torn frames without firing the error callback.)
+            //   3 = new decoder config (JSON {codec, description}, as /codec)
+            //       -- the stream switched displays (a foldable's panels), so
+            //       the next key has another resolution and parameter sets.
+            //   4 = the display turned: JSON {rotation} (see displayRotation)
+            //   5 = the device went silent or came back: JSON {online}
+            if (type === 5) {
+                try {
+                    const state = JSON.parse(new TextDecoder().decode(data));
+                    // The server's last word before it stops over a device that is gone.
+                    if (state.disconnected) deviceDisconnected = true;
+                    setDeviceOnline(state.online);
+                } catch (e) {
+                    log('bad online state: ' + e.message);
+                }
+                continue;
+            }
+            if (type === 4) {
+                try {
+                    displayRotation = JSON.parse(new TextDecoder().decode(data)).rotation;
+                    if (lastFrame) applyDisplayRotation(lastFrame);
+                    log('display rotation: ' + displayRotation);
+                } catch (e) {
+                    log('bad rotation: ' + e.message);
+                }
+                continue;
+            }
+            if (type === 3) {
+                try {
+                    const info = JSON.parse(new TextDecoder().decode(data));
+                    const desc = Uint8Array.from(atob(info.description), c => c.charCodeAt(0));
+                    decoderConfig = { codec: info.codec.trim(), description: desc, optimizeForLatency: true };
+                    setDisplaySize(info.display);
+                    try { decoder.close(); } catch (e) {}
+                    decoder = buildDecoder();
+                    decoder.configure(decoderConfig);
+                    _lockW = _lockH = 0;
+                    _cropSrcW = _cropSrcH = 0;
+                    gotKey = false;
+                    needsResync = false;
+                    log('display switched: codec ' + decoderConfig.codec + ' (hvcC ' + desc.length + 'B)');
+                } catch (e) {
+                    log('bad decoder config: ' + e.message);
+                }
+                continue;
+            }
             if (type === 2) {
                 try { decoder.close(); } catch (e) {}
                 decoder = buildDecoder();
@@ -1531,4 +1573,22 @@ async function run() {
         }
     }
 }
-run().catch(e => log('fatal: ' + e.message));
+// A stream that was running ended: the server stopped, over a device that is gone
+// or because it was told to. Say which, and nothing about what happens next: only a
+// server run with --reconnect comes back by itself, which is not known from here.
+// If it does (on the same address), start over. Asking for the page itself starts
+// nothing on the device, unlike /codec. (Any other way run() ends would end the same
+// way again, so it stays as it is.)
+async function waitForServerAndReload() {
+    offlineOverlay.querySelector('span').textContent =
+        deviceDisconnected ? 'The device disconnected' : 'The server stopped';
+    offlineOverlay.classList.remove('hidden');
+    for (;;) {
+        await new Promise(r => setTimeout(r, 2000));
+        try {
+            if ((await fetch('/', {cache: 'no-store'})).ok) break;
+        } catch (e) {}
+    }
+    location.reload();
+}
+run().catch(e => log('fatal: ' + e.message)).then(r => { if (r === 'ended') waitForServerAndReload(); });

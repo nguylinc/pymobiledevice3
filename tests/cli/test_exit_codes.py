@@ -270,10 +270,6 @@ def test_debugserver_lldb_exits_nonzero_when_the_app_is_not_installed(monkeypatc
         async def get_apps(self, bundle_identifiers: list[str]) -> dict[str, Any]:
             return {}
 
-    async def create_using_usbmux() -> object:
-        return object()
-
-    monkeypatch.setattr(debugserver, "create_using_usbmux", create_using_usbmux)
     monkeypatch.setattr(debugserver, "InstallationProxyService", FakeInstallationProxyService)
 
     with pytest.raises(typer.Exit) as exc_info:
@@ -306,4 +302,24 @@ def test_async_command_lets_the_command_clean_up_on_ctrl_c() -> None:
 
     assert exc_info.value.exit_code == 130
     assert cleaned_up == [True]
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_async_command_exits_quietly_on_a_second_ctrl_c_during_cleanup() -> None:
+    # Impatient double Ctrl-C: the first cancels the command, the second lands while its cleanup
+    # (e.g. closing services over the tunnel) is still running. The task keeps that
+    # KeyboardInterrupt as its result, so awaiting it again must not let it escape as a traceback.
+    @async_command
+    async def command() -> None:
+        try:
+            signal.raise_signal(signal.SIGINT)
+            await asyncio.sleep(10)
+        finally:
+            signal.raise_signal(signal.SIGINT)
+            await asyncio.sleep(10)
+
+    with pytest.raises(typer.Exit) as exc_info:
+        command()
+
+    assert exc_info.value.exit_code == 130
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler

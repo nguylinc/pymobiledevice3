@@ -16,7 +16,6 @@ import asyncio
 import base64
 import contextlib
 import datetime
-import errno
 import hmac
 import importlib.resources
 import ipaddress
@@ -40,16 +39,17 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import pymobiledevice3.resources
-from pymobiledevice3.exceptions import CoreDeviceError
+from pymobiledevice3.exceptions import ConnectionTerminatedError, CoreDeviceError
 from pymobiledevice3.remote.core_device.aac_eld import AAC_ELD_ASC_48K_STEREO_480, AACELDDecoder
 from pymobiledevice3.remote.core_device.configuration_service import ConfigurationService
+from pymobiledevice3.remote.core_device.device_info import DeviceInfoService, display_rotation, select_display
 from pymobiledevice3.remote.core_device.display_service import (
     MEDIA_IN_USE_MESSAGE,
     DisplayService,
     is_media_in_use_error,
+    require_video_stream_support,
 )
 from pymobiledevice3.remote.core_device.hid_service import (
-    DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
     HID_BUTTON_STATE_DOWN,
     HID_BUTTON_STATE_UP,
     TOUCHSCREEN_STATE_CONTACT,
@@ -65,57 +65,29 @@ from pymobiledevice3.remote.core_device.pasteboard_service import (
     data_item,
     read_pasteboard,
 )
+from pymobiledevice3.remote.core_device.rtp import (
+    extend_sequence,
+    rtcp_pli,
+    rtcp_receiver_report,
+    rtcp_sdes,
+    rtp_payload,
+)
+from pymobiledevice3.remote.remote_service import require_service
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.services.power_assertion import PowerAssertionService
-from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid
-
-_TUNNEL_DEAD_ERRNOS = {
-    errno.EHOSTUNREACH,
-    errno.EHOSTDOWN,
-    errno.ECONNREFUSED,
-    errno.ECONNRESET,
-    errno.ECONNABORTED,
-    errno.ENETUNREACH,
-    errno.ENETDOWN,
-    errno.ETIMEDOUT,
-    errno.EPIPE,
-}
-
-
-def _is_tunnel_dead_error(exc: BaseException) -> bool:
-    """Return True if *exc* (or any of its causes) is a "tunnel went away"
-    failure — i.e. the device-side QUIC endpoint is unreachable and no
-    amount of stream-level restart can recover. The caller should hand
-    off to the reconnect loop, which waits for tunneld to surface the
-    same UDID again."""
-    seen: set[int] = set()
-    cur: Optional[BaseException] = exc
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
-            return True
-        if isinstance(cur, asyncio.IncompleteReadError):
-            return True
-        if isinstance(cur, OSError) and cur.errno in _TUNNEL_DEAD_ERRNOS:
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
-
 
 # Named iOS hardware buttons → (usage_page, usage_code, hold_seconds).
 # Mirrors the table in cli/developer/core_device.py so the browser viewer
 # can offer a friendly UI.
 #
 # ``hold_seconds`` is how long to keep the button "pressed" between the
-# DOWN and UP IndigoButtonEvents. Most buttons want a near-instant tap
-# (0.05 s -- long enough that iOS doesn't reject it as a debounce
-# bounce, short enough to feel like a tap). Lock and Siri are explicit
-# press-and-holds: iOS won't sleep / start Siri on a microsecond-long
-# tap, because the same usage on real hardware is "side button held for
-# N ms". Empirically, 0.5 s sleeps the device, 1.0 s starts Siri.
+# DOWN and UP IndigoButtonEvents. Buttons want a near-instant tap (0.05 s --
+# long enough that iOS doesn't reject it as a debounce bounce). That includes
+# Lock: SpringBoard's LockButton long-press fires ~0.4 s in and opens Siri
+# instead of sleeping the device. Siri is the one press-and-hold (1.0 s).
 _NAMED_BUTTONS: dict[str, tuple[int, int, float]] = {
     "home": (0x0C, 0x40, 0.05),
-    "lock": (0x0C, 0x30, 0.5),
+    "lock": (0x0C, 0x30, 0.05),
     "volume-up": (0x0C, 0xE9, 0.05),
     "volume-down": (0x0C, 0xEA, 0.05),
     "mute": (0x0C, 0xE2, 0.05),
@@ -138,7 +110,7 @@ _HEVC_NAL_AP = 48  # Aggregation Packet
 _HEVC_NAL_FU = 49  # Fragmentation Unit
 
 
-def _is_key_nal(nal_type: int) -> bool:
+def is_key_nal(nal_type: int) -> bool:
     return nal_type in (_HEVC_NAL_IDR_W_RADL, _HEVC_NAL_IDR_N_LP, _HEVC_NAL_CRA)
 
 
@@ -403,17 +375,21 @@ async def capture_rtp_to_file(
     rsd: RemoteServiceDiscoveryService,
     output_path: Path,
     *,
-    display_id: int = 1,
+    display_id: Optional[int] = None,
     duration: float = 5.0,
     receiver_port: int = 0,
 ) -> int:
     """Capture raw RTP packets from the device's screen-stream into a file.
 
     Each packet is written as ``[4-byte BE length][packet bytes]``. Returns the
-    number of captured packets.
+    number of captured packets. ``display_id=None`` captures the built-in
+    display in use (on a foldable, the lit panel).
     """
     sender_ip = rsd.service.address[0]
     captured = 0
+    if display_id is None:
+        async with DeviceInfoService(rsd) as info:
+            display_id = int(select_display(await info.get_display_info())["displayId"])
     async with DisplayService(rsd) as service:
         # Bind the RTP receiver on the right transport (pytcp stack over the userspace tunnel,
         # host kernel socket otherwise) and advertise the matching address to the device.
@@ -624,20 +600,31 @@ class _SubState:
             self.needs_key_since = now
 
 
-# Watchdog tuning. We learned the hard way that restarts are expensive --
-# they churn the device's coredeviced and, if fired too frequently, wedge it
-# into a state where new RemoteXPC handshakes time out and only a reboot
-# recovers. So we err on the side of patience:
+# Watchdog tuning. The device sends an RTCP sender report every second for as long as
+# the media session lives, also while the screen is unchanged and the encoder emits no
+# frames at all (an idle screen stays silent until something on it moves). So a session
+# is judged by its datagrams, never by its frames: frames stopping is the normal idle
+# state, datagrams stopping means the session or the link is gone.
 #
-# - ``_STALL_RESTART_SECS``: only restart after a sustained gap, not a blip.
-# - ``_STALL_RESTART_COOLDOWN_SECS``: long enough that legitimate idles
-#   (locked device, no on-screen activity) don't loop us into a hot restart.
-# - ``_MAX_STALL_RESTARTS``: an absolute backstop -- if this many restarts
-#   in a row don't fix things, the device daemon is wedged and another
-#   restart will just make it worse. Bail and require a manual page reload.
+# Restarts are expensive -- they churn the device's coredeviced and, if fired too
+# frequently, wedge it into a state where new RemoteXPC handshakes time out and only a
+# reboot recovers. So we err on the side of patience:
+#
+# - ``_STALL_RESTART_SECS``: how long the device must send nothing before a restart.
+# - ``_STALL_RESTART_COOLDOWN_SECS``: the minimum spacing between two restarts.
+# - ``_MAX_STALL_RESTARTS``: an absolute backstop -- if this many restarts in a row
+#   bring no datagram back, the device daemon is wedged and another restart will just
+#   make it worse. Bail and require a manual page reload.
+#
+# Silence alone never means the device left: that is decided by whether it still
+# answers a ping (:meth:`ScreenStreamServer._device_reachable`), asked after a
+# failed restart and every ``_REACHABILITY_PROBE_INTERVAL_SECS`` for as long as nothing
+# arrives.
 _STALL_RESTART_SECS = 5.0
 _STALL_RESTART_COOLDOWN_SECS = 15.0
 _MAX_STALL_RESTARTS = 3
+_REACHABILITY_PROBE_INTERVAL_SECS = 15.0
+_REACHABILITY_PROBE_TIMEOUT_SECS = 5.0
 
 
 def _respond(
@@ -676,7 +663,7 @@ class ScreenStreamServer:
         *,
         bind: str = "127.0.0.1",
         http_port: int = 8080,
-        display_id: int = 1,
+        display_id: Optional[int] = None,
         password: Optional[str] = None,
         audio_default_on: bool = True,
         allow_rtcp_fb: bool = False,
@@ -711,7 +698,28 @@ class ScreenStreamServer:
         # viewer's same-origin fetches by itself.
         self._password = password
         self._http_port = http_port
-        self._display_id = display_id
+        # ``display_id=None`` follows the built-in display in use: a foldable
+        # lights one panel at a time, so the stream (and the touchscreen that
+        # input goes to) switches panels when the device is folded or unfolded.
+        # An explicit id pins the stream to that display.
+        self._follow_active_display = display_id is None
+        self._display_id = 1 if display_id is None else display_id
+        # ``uniqueId`` of the streamed display: names the touchscreen that
+        # drives it (see UniversalHIDServiceService.touchscreen_service_id).
+        self._display_unique_id: Optional[str] = None
+        # Its pixel size (``currentMode.size``), sent to the viewer with the
+        # decoder config so it can cut the encoder's padding off the frames.
+        self._display_size: Optional[tuple[int, int]] = None
+        # Clockwise degrees that turn its frames upright (see display_rotation);
+        # sent with the decoder config, and as framing type 4 when it changes.
+        self._display_rotation = 0
+        # _ServiceID of that touchscreen; resolved lazily by _ensure_hid.
+        self._touch_service_id: Optional[int] = None
+        # Set when the stream switches displays: the next keyframe has a
+        # different resolution, so the viewer must reconfigure its decoder
+        # (framing type 3) before decoding it.
+        self._reconfigure_pending = False
+        self._display_monitor_task: Optional[asyncio.Task[None]] = None
         self._audio_default_on = audio_default_on
         self._https = https
         # Protobuf-level negotiation knobs forwarded to every
@@ -831,13 +839,17 @@ class ScreenStreamServer:
         self._hid_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
         self._hid_worker_task: Optional[asyncio.Task[None]] = None
 
-        # Stall-detection bookkeeping. Updated whenever an AU is forwarded;
-        # the watchdog restarts the stream (forcing a fresh IDR) if no AU
-        # has progressed within :data:`_STALL_RESTART_SECS` while we have
-        # at least one subscriber attached.
-        self._last_good_au_t: float = 0.0
+        # Liveness bookkeeping for the stall watchdog. ``_last_packet_t`` is the last
+        # datagram (RTP or RTCP) the device sent on the video session and
+        # ``_stream_started_t`` the start of that session, which gets the same
+        # :data:`_STALL_RESTART_SECS` to produce its first one.
+        self._last_packet_t: float = 0.0
+        self._stream_started_t: float = 0.0
         self._last_restart_t: float = 0.0
         self._consecutive_restarts: int = 0
+        self._last_probe_t: float = 0.0
+        # What the viewers were last told (framing type 5): the device went silent.
+        self._device_silent = False
 
         # Last value pushed for write-only knobs (deviceincreasecontrast
         # has no getter on the device). Lets /accessibility report the
@@ -866,17 +878,10 @@ class ScreenStreamServer:
         # fresh DisplayService session cleanly.
         self._keep_awake_task: Optional[asyncio.Task[None]] = None
 
-        # Disconnect-recovery state. The stall watchdog sets
-        # ``_reconnect_signal`` when it detects "tunnel is dead" errors
-        # (e.g. the device left Wi-Fi or the upstream VPN dropped);
-        # _reconnect_loop then tears the existing streams down, polls
-        # tunneld for the same UDID, and rebinds ``self._rsd`` once the
-        # device returns. Existing HTTP connections (viewer, /stream.bin)
-        # keep running through the gap -- the browser's offline overlay
-        # masks the freeze, and AUs resume after rebind.
-        self._reconnect_signal = asyncio.Event()
-        self._reconnect_task: Optional[asyncio.Task[None]] = None
-        self._reconnect_poll_interval = 2.0
+        # Set by the stall watchdog once the device no longer answers on the tunnel.
+        # :meth:`serve` then shuts down and raises, which is what the CLI's
+        # ``--reconnect`` retries on.
+        self._device_disconnected = asyncio.Event()
 
     # ----- per-session UDP receiver -----------------------------------------
     async def _udp_recv_and_depacketize(self, transport: UdpMediaTransport) -> None:
@@ -894,10 +899,7 @@ class ScreenStreamServer:
         # never happen).
         #
         # Dropping AUs means a brief picture freeze on each loss, recovered
-        # at the encoder's next IDR. To bound the freeze when the encoder
-        # is slow to emit a fresh key (or stops entirely), the dispatch loop
-        # also restarts the whole media stream once we've held the picture
-        # for more than ``_STALL_RESTART_SECS`` — see ``_stall_watchdog``.
+        # at the IDR requested for it (``_request_recovery_idr``).
         last_seq: Optional[int] = None
         au_corrupt = False
         # Stats for diagnosing the corruption pattern. Sampled into the log
@@ -917,18 +919,13 @@ class ScreenStreamServer:
             except Exception:
                 logger.exception("recv task crashed")
                 return
-            if len(data) < 12:
-                continue
-            pt = data[1] & 0x7F
-            if 64 <= pt <= 95:  # RTCP
+            # The device's once-a-second sender reports count too: they are what
+            # keeps arriving while the screen is idle. See ``_stall_watchdog``.
+            self._last_packet_t = loop.time()
+            payload = rtp_payload(data)
+            if payload is None:
                 continue
             marker = (data[1] >> 7) & 1
-            cc = data[0] & 0x0F
-            header_len = 12 + cc * 4
-            if data[0] & 0x10:  # extension
-                ext_len = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
-                header_len += 4 + ext_len * 4
-            payload = data[header_len:]
 
             # Any RTP gap → discard the in-flight FU buffer (don't stitch
             # non-contiguous payloads into a single NAL) AND mark the whole
@@ -977,14 +974,7 @@ class ScreenStreamServer:
                 ):
                     with contextlib.suppress(OSError):
                         await self._active_sock.sendto(self._build_rctl_companion_packet(), *self._rtcp_dest)
-            cur_ext = self._rtp_highest_seq
-            cycles = (cur_ext >> 16) & 0xFFFF
-            last_seq16 = cur_ext & 0xFFFF
-            if seq < last_seq16 and (last_seq16 - seq) > 0x8000:
-                cycles = (cycles + 1) & 0xFFFF  # seq number wrapped
-            new_ext = (cycles << 16) | seq
-            if cur_ext == 0 or ((new_ext - cur_ext) & 0xFFFFFFFF) < 0x80000000:
-                self._rtp_highest_seq = new_ext
+            self._rtp_highest_seq = extend_sequence(self._rtp_highest_seq, seq)
             if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
                 forward = ((seq - last_seq) & 0xFFFF) < 0x8000  # heuristic for "ahead"
                 if forward:
@@ -1039,7 +1029,7 @@ class ScreenStreamServer:
                             logger.info(f"WebCodecs codec string: {self._codec_string}")
                         except Exception as exc:
                             logger.warning(f"failed to parse SPS: {exc}")
-                if _is_key_nal(nt):
+                if is_key_nal(nt):
                     au_is_key = True
                 current_au.append(nal)
 
@@ -1089,23 +1079,28 @@ class ScreenStreamServer:
                         self._saw_first_key = True
                         if self._codec_string is not None:
                             self._stream_ready.set()
-                    self._last_good_au_t = loop.time()
+                        if self._reconfigure_pending:
+                            config_msg = self._build_decoder_config_message()
+                            if config_msg is not None:
+                                self._reconfigure_pending = False
+                                for q in self._subscribers:
+                                    q.put_nowait(config_msg)
+                    au_t = loop.time()
                     # Feed the byte-rate window used by the decoder-refresh
                     # motion detector. Count DELTA AUs only: a forced IDR is
                     # ~200-300 KB and alone exceeds motion_threshold_bps, so
                     # counting keyframes would make a single refresh IDR read
                     # as "motion" and fire the next refresh, which is another
                     # IDR — a self-reinforcing PLI storm on a static screen
-                    # that eventually stalls the device encoder (confirmed via
-                    # syslog: 23 forced keyframes in 44 s with zero motion
-                    # input -> "no AU progress" stall). Genuine motion shows up
+                    # (confirmed via syslog: 23 forced keyframes in 44 s with
+                    # zero motion input). Genuine motion shows up
                     # as a high *delta* byte rate, so excluding keyframes keeps
                     # real-motion refreshes while killing the static-screen
                     # storm. Always prune so stale entries expire even across
                     # a run of keyframes.
                     if not au_is_key:
-                        self._au_byte_window.append((self._last_good_au_t, len(au_data)))
-                    while self._au_byte_window and self._au_byte_window[0][0] < self._last_good_au_t - 1.0:
+                        self._au_byte_window.append((au_t, len(au_data)))
+                    while self._au_byte_window and self._au_byte_window[0][0] < au_t - 1.0:
                         self._au_byte_window.popleft()
                     if self._saw_first_key:
                         for q, state in list(self._subscribers.items()):
@@ -1143,32 +1138,6 @@ class ScreenStreamServer:
                 au_corrupt = False
 
     # ----- RTCP feedback ----------------------------------------------------
-    def _build_rtcp_pli(self) -> bytes:
-        """Build an RTCP Picture Loss Indication (RFC 4585 §6.3.1).
-
-        Sent when we detect dropped AUs so the device-side encoder emits a
-        fresh IDR. Without this the browser's decoder gets stuck waiting
-        for a keyframe that, on a long-GOP stream, may never come.
-
-        Format (12 bytes total)::
-
-            byte 0  : V=2 P=0 FMT=1   (0x81)
-            byte 1  : PT=206 PSFB     (0xCE)
-            bytes 2-3: length=2 (3 words)
-            bytes 4-7: sender SSRC (ours)
-            bytes 8-11: media source SSRC (device's)
-        """
-        import struct as _struct
-
-        return _struct.pack(
-            "!BBHII",
-            0x81,
-            0xCE,
-            2,
-            self._local_ssrc & 0xFFFFFFFF,
-            self._remote_ssrc & 0xFFFFFFFF,
-        )
-
     async def _send_rtcp_pli(self) -> None:
         transport = self._active_sock
         if transport is None or self._rtcp_dest is None:
@@ -1176,7 +1145,7 @@ class ScreenStreamServer:
         if not (self._local_ssrc and self._remote_ssrc):
             return
         try:
-            await transport.sendto(self._build_rtcp_pli(), *self._rtcp_dest)
+            await transport.sendto(rtcp_pli(self._local_ssrc, self._remote_ssrc), *self._rtcp_dest)
             logger.debug("sent RTCP PLI (requested fresh keyframe)")
         except OSError as exc:
             logger.debug("PLI send failed (%s)", exc)
@@ -1262,75 +1231,12 @@ class ScreenStreamServer:
                 continue
             tick += 1
 
-    def _build_rtcp_rr(self) -> bytes:
-        """Build a minimal RTCP Receiver Report for the active stream.
-
-        The device's ``streamConfig`` says ``RTCPTimeoutEnabled=True`` -- if we
-        never send RTs the encoder stalls within ~25 s. A single Receiver
-        Report (32 bytes) every second is enough to keep it producing frames.
-
-        Format (RFC 3550 §6.4.2): one RR with one report block, followed by an
-        SDES/CNAME chunk to form a proper compound packet::
-
-            byte 0  : V=2 P=0 RC=1     (0x81)
-            byte 1  : PT=201 (RR)      (0xC9)
-            bytes 2-3: length=7 (8 words total)
-            bytes 4-7: sender SSRC      (our LocalSSRC)
-            bytes 8-11: SSRC_1          (device's SSRC = RemoteSSRC)
-            byte 12 : fraction lost (0)
-            13-15   : cumulative packets lost (0)
-            16-19   : extended highest seq received
-            20-23   : interarrival jitter (0)
-            24-27   : last SR timestamp (0 -- we never received SR)
-            28-31   : delay since last SR (0)
-
-        The trailing SDES matches Xcode's mirror exactly (confirmed by device
-        syslog: Xcode always sends ``RR`` + ``SDES`` compounds, never a bare RR)
-        and satisfies RFC 3550 §6.1, which requires every compound RTCP packet
-        to carry an SDES with a CNAME.
-        """
-        import struct as _struct
-
-        rr = _struct.pack(
-            "!BBHII BBBB IIII",
-            0x81,
-            0xC9,
-            7,
-            self._local_ssrc & 0xFFFFFFFF,
-            self._remote_ssrc & 0xFFFFFFFF,
-            0,  # fraction lost
-            0,
-            0,
-            0,  # cumulative loss (3 bytes — packed as 3x B)
-            self._rtp_highest_seq & 0xFFFFFFFF,
-            0,
-            0,
-            0,
-        )
-        return rr + self._build_rtcp_sdes(self._local_ssrc)
-
-    @staticmethod
-    def _build_rtcp_sdes(ssrc: int) -> bytes:
-        """Minimal RTCP SDES chunk (RFC 3550 §6.5) with an empty CNAME,
-        byte-identical to Xcode's mirror (``81 ca 0002 <ssrc> 01 00 00 00``):
-        V=2 SC=1, PT=202, one source chunk = SSRC + a zero-length CNAME item
-        (type 1, len 0) + null terminator + padding to a 32-bit boundary."""
-        import struct as _struct
-
-        return _struct.pack(
-            "!BBHI BBBB",
-            0x81,  # V=2, P=0, SC=1
-            0xCA,  # PT=202 (SDES)
-            2,  # length = 3 words
-            ssrc & 0xFFFFFFFF,
-            0x01,  # SDES item type 1 = CNAME
-            0x00,  # CNAME length 0 (empty, as Xcode sends)
-            0x00,  # item type 0 = END of items
-            0x00,  # padding to 32-bit boundary
-        )
-
     async def _rtcp_send_loop(self, transport: UdpMediaTransport) -> None:
-        """Periodically send RTCP RR to the device so the encoder doesn't time out."""
+        """Send a Receiver Report every second, or the encoder stalls within ~25 s (the device's
+        ``streamConfig`` says ``RTCPTimeoutEnabled``).
+
+        Each goes compound with an SDES, as Xcode's mirror always sends them (confirmed by device
+        syslog) and as RFC 3550 §6.1 requires."""
         while True:
             try:
                 await asyncio.sleep(1.0)
@@ -1338,36 +1244,13 @@ class ScreenStreamServer:
                 return
             if self._rtcp_dest is None or self._rtp_packets_received == 0:
                 continue
-            packet = self._build_rtcp_rr()
+            packet = rtcp_receiver_report(self._local_ssrc, self._remote_ssrc, self._rtp_highest_seq)
+            packet += rtcp_sdes(self._local_ssrc)
             try:
                 await transport.sendto(packet, *self._rtcp_dest)
             except OSError as exc:
                 logger.debug("RTCP send failed (%s); the socket may be torn down", exc)
                 return
-
-    def _build_audio_rtcp_rr(self) -> bytes:
-        """Audio-side counterpart of :meth:`_build_rtcp_rr` (RFC 3550 §6.4.2).
-        Same RR + SDES/CNAME compound shape (Xcode sends SDES on the audio
-        stream too); just uses the audio session's SSRCs and highest-seq."""
-        import struct as _struct
-
-        rr = _struct.pack(
-            "!BBHII BBBB IIII",
-            0x81,
-            0xC9,
-            7,
-            self._audio_local_ssrc & 0xFFFFFFFF,
-            self._audio_remote_ssrc & 0xFFFFFFFF,
-            0,
-            0,
-            0,
-            0,
-            self._audio_rtp_highest_seq & 0xFFFFFFFF,
-            0,
-            0,
-            0,
-        )
-        return rr + self._build_rtcp_sdes(self._audio_local_ssrc)
 
     async def _audio_rtcp_send_loop(self, transport: UdpMediaTransport) -> None:
         """Periodically send RTCP RR for the audio stream. Without this
@@ -1391,7 +1274,10 @@ class ScreenStreamServer:
             # (Video never hit this: the screen always emits video immediately.)
             if self._audio_rtcp_dest is None:
                 continue
-            packet = self._build_audio_rtcp_rr()
+            # compound with an SDES, as the video one: Xcode sends it on the audio stream too
+            packet = rtcp_receiver_report(
+                self._audio_local_ssrc, self._audio_remote_ssrc, self._audio_rtp_highest_seq
+            ) + rtcp_sdes(self._audio_local_ssrc)
             try:
                 await transport.sendto(packet, *self._audio_rtcp_dest)
             except OSError as exc:
@@ -1440,32 +1326,15 @@ class ScreenStreamServer:
             except Exception:
                 logger.exception("audio recv task crashed")
                 return
-            if len(data) < 12:
-                continue
-            pt = data[1] & 0x7F
-            if 64 <= pt <= 95:  # RTCP -- ignore
+            payload = rtp_payload(data)
+            if payload is None:
                 continue
             # Track sequence + receive count so our RR reports a sensible
             # extended-highest-seq field. Without this the encoder reaps
             # the audio session after 20 s (RTCPTimeoutInterval).
             self._audio_rtp_packets_received += 1
             seq = int.from_bytes(data[2:4], "big")
-            cur_ext = self._audio_rtp_highest_seq
-            cycles = (cur_ext >> 16) & 0xFFFF
-            last_seq16 = cur_ext & 0xFFFF
-            if seq < last_seq16 and (last_seq16 - seq) > 0x8000:
-                cycles = (cycles + 1) & 0xFFFF
-            new_ext = (cycles << 16) | seq
-            if cur_ext == 0 or ((new_ext - cur_ext) & 0xFFFFFFFF) < 0x80000000:
-                self._audio_rtp_highest_seq = new_ext
-            cc = data[0] & 0x0F
-            header_len = 12 + cc * 4
-            if data[0] & 0x10:  # extension
-                if header_len + 4 > len(data):
-                    continue
-                ext_len = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
-                header_len += 4 + ext_len * 4
-            payload = data[header_len:]
+            self._audio_rtp_highest_seq = extend_sequence(self._audio_rtp_highest_seq, seq)
             if not payload:
                 continue
             try:
@@ -1706,10 +1575,9 @@ class ScreenStreamServer:
                     self._local_ssrc,
                     self._remote_ssrc,
                 )
-            # Seed the stall timer to "now" so the watchdog gives the new
-            # stream ``_STALL_RESTART_SECS`` to produce its first AU instead
-            # of firing immediately on its zero-initialised value.
-            self._last_good_au_t = asyncio.get_running_loop().time()
+            # The watchdog gives the new session ``_STALL_RESTART_SECS`` from here
+            # to send its first datagram.
+            self._stream_started_t = asyncio.get_running_loop().time()
             self._stream_dirty = False
 
     # ----- HID (touch + buttons) -------------------------------------------
@@ -1829,6 +1697,11 @@ class ScreenStreamServer:
                 uhs = UniversalHIDServiceService(self._rsd)
                 await uhs.connect()
                 self._uhs = uhs
+            if self._touch_service_id is None:
+                self._touch_service_id = await self._uhs.touchscreen_service_id(self._display_unique_id)
+                logger.info(
+                    "touch input -> touchscreen _ServiceID %d (display %d)", self._touch_service_id, self._display_id
+                )
             if self._indigo is None:
                 indigo = IndigoHIDService(self._rsd)
                 await indigo.connect()
@@ -1851,6 +1724,7 @@ class ScreenStreamServer:
                 with contextlib.suppress(Exception):
                     await self._uhs.close()
                 self._uhs = None
+            self._touch_service_id = None
             if self._indigo is not None:
                 with contextlib.suppress(Exception):
                     await self._indigo.close()
@@ -1911,19 +1785,16 @@ class ScreenStreamServer:
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid touch request: {exc}".encode()
         await self._ensure_hid()
-        assert self._uhs is not None
+        assert self._uhs is not None and self._touch_service_id is not None
+        service_id = self._touch_service_id
         if op == "contact":
-            await self._uhs.send_touchscreen(
-                TOUCHSCREEN_STATE_CONTACT, x, y, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-            )
+            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
         elif op == "release":
-            await self._uhs.send_touchscreen(
-                TOUCHSCREEN_STATE_RELEASE, x, y, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-            )
+            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
         elif op == "tap":
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y)
+            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
             await asyncio.sleep(0.05)
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y)
+            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
         else:
             return 400, f"unknown touch type {op!r}".encode()
         return 200, b"ok"
@@ -1974,10 +1845,8 @@ class ScreenStreamServer:
         assert self._indigo is not None
         if state == "press":
             await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
-            # Hold matters: Home is a tap (fires on any duration), but Lock
-            # wants ~0.5 s for iOS to sleep the device and Siri ~1.0 s for
-            # iOS to start listening. A 70 µs DOWN→UP gap (no sleep) is
-            # treated as bounce-noise for these buttons.
+            # Hold matters: a 70 µs DOWN→UP gap (no sleep) is treated as
+            # bounce-noise, and Siri needs ~1.0 s to start listening.
             await asyncio.sleep(hold_seconds)
             await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
         elif state == "down":
@@ -2255,7 +2124,7 @@ class ScreenStreamServer:
                 except Exception:
                     logger.exception("failed to build hvcC record")
             if self._codec_string and description_b64:
-                body = json.dumps({"codec": self._codec_string, "description": description_b64}).encode()
+                body = json.dumps(self._decoder_config(description_b64)).encode()
                 status = b"200 OK"
             else:
                 body = b""
@@ -2616,6 +2485,8 @@ class ScreenStreamServer:
         # so it should stay rare.
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
         queue.put_nowait(self._init_sequence)
+        if self._device_silent:
+            queue.put_nowait(self._device_online_message())
         # New subscribers start with needs_key=True so the broadcast
         # loop holds live deltas until the PLI-induced IDR arrives
         # (deltas reference frames this subscriber never saw, otherwise
@@ -2632,7 +2503,7 @@ class ScreenStreamServer:
         # forever. Retry the PLI twice, then stop asking nicely and force
         # a session restart — a fresh session always opens with a clean
         # IDR without any PLI involved. Don't keep spamming PLIs beyond
-        # that: on iOS 26/27 a PLI barrage is itself what corrupts or
+        # that: on iOS 27 a PLI barrage is itself what corrupts or
         # stalls the encoder (see ``_fire_decoder_refresh``).
         async def _bootstrap_key_escalation():
             for attempt in range(3):
@@ -2791,166 +2662,214 @@ class ScreenStreamServer:
             return
         self._fire_decoder_refresh(now, reason=reason)
 
+    def _broadcast_device_silent(self, silent: bool) -> None:
+        """Framing type 5: ``{"online": bool}``, whether the device is still sending anything
+        (with ``"disconnected": true`` once it is gone and the server is stopping)."""
+        self._device_silent = silent
+        message = self._device_online_message()
+        for q in self._subscribers:
+            q.put_nowait(message)
+
+    def _device_online_message(self) -> bytes:
+        state = {"online": not self._device_silent}
+        if self._device_disconnected.is_set():
+            # The last thing the viewers hear: why their stream is about to end.
+            state["disconnected"] = True
+        body = json.dumps(state).encode()
+        return (len(body) + 1).to_bytes(4, "big") + b"\x05" + body
+
+    def _stall_restart_due(self, now: float) -> bool:
+        """One watchdog tick: tell the viewers about a silence starting or ending, and
+        return whether the media session should be restarted now."""
+        silent_for = now - max(self._last_packet_t, self._stream_started_t)
+        silent = silent_for > _STALL_RESTART_SECS
+        # A fresh session's grace period is not the device coming back: only a
+        # datagram of that session is.
+        if silent != self._device_silent and (silent or self._last_packet_t > self._stream_started_t):
+            self._broadcast_device_silent(silent)
+        if not silent:
+            # Forgive prior restarts only once the device answered the last one; the
+            # grace period of a fresh session is not an answer.
+            if self._last_packet_t > self._last_restart_t:
+                self._consecutive_restarts = 0
+            return False
+        if now - self._last_restart_t < _STALL_RESTART_COOLDOWN_SECS:
+            return False
+        if self._consecutive_restarts >= _MAX_STALL_RESTARTS:
+            # Further restarts aren't fixing things. Stop pummelling the
+            # device daemon -- next time the user reloads the page the
+            # cold /codec path will attempt a fresh start anyway.
+            return False
+        self._consecutive_restarts += 1
+        if self._consecutive_restarts == _MAX_STALL_RESTARTS:
+            logger.warning("last restart attempt: after it, reload the page or use Force Restart")
+        logger.warning(
+            "nothing from the device in %.1fs (attempt %d/%d) - restarting stream",
+            silent_for,
+            self._consecutive_restarts,
+            _MAX_STALL_RESTARTS,
+        )
+        self._last_restart_t = now
+        return True
+
+    def _reachability_probe_due(self, now: float) -> bool:
+        """Whether to ask if the device is still there: nothing arrives from it (or no
+        session ever started), and the last probe is an interval old."""
+        if now - max(self._last_packet_t, self._stream_started_t) <= _STALL_RESTART_SECS:
+            return False
+        return now - self._last_probe_t >= _REACHABILITY_PROBE_INTERVAL_SECS
+
+    async def _device_reachable(self) -> bool:
+        """Whether the device still answers on the tunnel: an HTTP/2 PING on the RSD
+        connection, which its ``remoted`` acknowledges. The media session and the display
+        daemon play no part in it, so a wedged daemon reads as reachable."""
+        try:
+            await asyncio.wait_for(self._rsd.service.ping(), timeout=_REACHABILITY_PROBE_TIMEOUT_SECS)
+        except Exception:
+            # No answer in time, or the connection is gone: unreachable either way.
+            logger.debug("reachability probe failed", exc_info=True)
+            return False
+        return True
+
     async def _stall_watchdog(self) -> None:
-        """Restart the media stream when the encoder stops cooperating.
+        """Restart the media session when the device stops sending anything, and end
+        :meth:`serve` when the device itself is gone.
 
-        Two triggers:
-          1. **AU stall** — no AU progressed in :data:`_STALL_RESTART_SECS`
-             (encoder stopped emitting entirely — e.g. after it choked on
-             a PLI, or the display slept).
-          2. **Ignored key request** — AUs keep flowing but a subscriber
-             has been sitting in ``needs_key`` for longer than
-             ``_NEEDS_KEY_RESTART_SECS``: the encoder is emitting deltas
-             while ignoring our PLIs, so the subscriber would freeze
-             forever. A session restart is the only reliable way to get
-             an IDR out of a semi-wedged encoder.
-
-        Honours :data:`_STALL_RESTART_COOLDOWN_SECS` so a legitimate idle
-        (e.g. the device is locked) doesn't loop us into a hot restart cycle.
+        Silence is measured on datagrams, not frames: an unchanged screen makes the
+        encoder emit no frames for as long as it stays unchanged (a minute between two
+        clock ticks is ordinary) and the stream resumes by itself, while the device's
+        RTCP sender reports keep coming once a second. Only those stopping too means
+        the session or the link is gone; which of the two is what
+        :meth:`_device_reachable` tells. It is asked whatever left the stream down (a
+        start that never succeeded included), so a disconnect is noticed with no viewer
+        attached too.
         """
         loop = asyncio.get_running_loop()
         check_interval = max(_STALL_RESTART_SECS / 4, 0.25)
-        while True:
+        while not self._device_disconnected.is_set():
             try:
                 await asyncio.sleep(check_interval)
             except asyncio.CancelledError:
                 return
-            if not self._subscribers:
-                continue
-            if self._active_service is None:
-                continue
-            now = loop.time()
-            stalled = now - self._last_good_au_t > _STALL_RESTART_SECS
-            # NOTE: master restarts ONLY on a true AU stall. The branch added a
-            # second "key_starved" trigger (restart if any subscriber sat in
-            # needs_key > needs_key_restart_secs) -- but under motion the browser's
-            # WebCodecs decoder flags needs_key constantly, so that fired ~every
-            # few seconds and hammered the stream with restarts (fps->0), a
-            # regression vs master (0 restarts on the same motion). Restore
-            # master's single AU-stall trigger. A genuinely wedged encoder that
-            # ignores PLIs is still caught by the true AU stall.
-            if not stalled:
-                # Stream is making progress -- prior restarts are forgiven.
-                self._consecutive_restarts = 0
-                continue
-            if now - self._last_restart_t < _STALL_RESTART_COOLDOWN_SECS:
-                continue
-            if self._consecutive_restarts >= _MAX_STALL_RESTARTS:
-                # Further restarts aren't fixing things. Stop pummelling the
-                # device daemon -- next time the user reloads the page the
-                # cold /codec path will attempt a fresh start anyway.
-                continue
-            self._consecutive_restarts += 1
-            logger.warning(
-                "no AU progress in %.1fs (subscribers=%d, attempt %d/%d) - restarting stream",
-                now - self._last_good_au_t,
-                len(self._subscribers),
-                self._consecutive_restarts,
-                _MAX_STALL_RESTARTS,
-            )
-            self._last_restart_t = now
-            # Bound the whole restart so a hang on the device side
-            # (cleanup or start) can't hold _stream_lock forever and
-            # silently block subsequent /codec and /stream.bin paths.
-            # The inner _stop_active_stream already bounds its own
-            # XPC calls; this is the outer safety net covering the
-            # start side too (connect / start_video_stream).
-            try:
-                await asyncio.wait_for(self._ensure_fresh_stream(force=True), timeout=10.0)
-            except asyncio.TimeoutError:
-                logger.warning("stall-watchdog restart did not complete within 10s")
-            except Exception as exc:
-                if _is_tunnel_dead_error(exc):
-                    logger.warning("device appears disconnected (%s); handing off to reconnect loop", exc)
-                    self._reconnect_signal.set()
-                else:
-                    logger.exception("stall-watchdog restart failed")
+            restart_failed = False
+            # Never started: the first /codec starts it. A restart already in flight
+            # (Force Restart, a display switch) is not one more to queue behind.
+            if (
+                self._stream_started_t != 0.0
+                and not self._stream_lock.locked()
+                and self._stall_restart_due(loop.time())
+            ):
+                # Bound the whole restart so a hang on the device side
+                # (cleanup or start) can't hold _stream_lock forever and
+                # silently block subsequent /codec and /stream.bin paths.
+                # The inner _stop_active_stream already bounds its own
+                # XPC calls; this is the outer safety net covering the
+                # start side too (connect / start_video_stream).
+                try:
+                    await asyncio.wait_for(self._ensure_fresh_stream(force=True), timeout=10.0)
+                except asyncio.TimeoutError:
+                    restart_failed = True
+                    logger.warning("stall-watchdog restart did not complete within 10s")
+                except Exception as exc:
+                    restart_failed = True
+                    # (The probe below tells whether this was the device leaving.)
+                    logger.warning("stall-watchdog restart failed: %s", exc or type(exc).__name__)
+                    logger.debug("stall-watchdog restart failure", exc_info=True)
+            if restart_failed or self._reachability_probe_due(loop.time()):
+                self._last_probe_t = loop.time()
+                if not await self._device_reachable():
+                    logger.warning("the device is unreachable")
+                    self._device_disconnected.set()
+                    self._broadcast_device_silent(True)
 
-    async def _reconnect_loop(self) -> None:
-        """Wait for a disconnect signal, then poll tunneld until the
-        same UDID reappears, rebind ``self._rsd``, and resume streaming.
+    def _build_decoder_config_message(self) -> Optional[bytes]:
+        """Framing type 3: the viewer's new decoder config, ``{codec, description}`` JSON.
 
-        Triggered from the stall watchdog when restart fails with a
-        tunnel-level error (No route to host, Connection reset, etc.).
-        We tear down the active video/audio sessions (whose sockets and
-        XPC channels are pointing at the dead tunnel), mark every
-        subscriber as ``needs_key`` so the post-rebind IDR rebuilds
-        their decoders, then poll tunneld every
-        ``_reconnect_poll_interval`` seconds for the device. When it
-        comes back we swap in the fresh RSD and kick off a new media
-        stream; the browser-side offline overlay clears the moment AUs
-        flow again.
+        Same payload as ``/codec``, built from the current stream's parameter sets.
+        ``None`` while any of them is missing.
         """
-        udid = str(self._rsd.udid)
+        if not (self._codec_string and self._vps_nal and self._sps_nal and self._pps_nal):
+            return None
+        hvcc = hevc_decoder_configuration_record(self._vps_nal, self._sps_nal, self._pps_nal)
+        body = json.dumps(self._decoder_config(base64.b64encode(hvcc).decode())).encode()
+        return (len(body) + 1).to_bytes(4, "big") + b"\x03" + body
+
+    def _decoder_config(self, description_b64: str) -> dict[str, Any]:
+        """The viewer's decoder config: codec string, hvcC record and the streamed display's size."""
+        config: dict[str, Any] = {"codec": self._codec_string, "description": description_b64}
+        if self._display_size is not None:
+            config["display"] = {
+                "width": self._display_size[0],
+                "height": self._display_size[1],
+                "rotation": self._display_rotation,
+            }
+        return config
+
+    def _broadcast_rotation(self) -> None:
+        """Framing type 4: ``{"rotation": degrees}``, the streamed display turned (no stream change)."""
+        body = json.dumps({"rotation": self._display_rotation}).encode()
+        message = (len(body) + 1).to_bytes(4, "big") + b"\x04" + body
+        for q in self._subscribers:
+            q.put_nowait(message)
+
+    def _apply_display(self, display: dict[str, Any]) -> bool:
+        """Make *display* (a ``get_display_info`` entry) the streamed one; True if it changed."""
+        display_id = int(display["displayId"])
+        unique_id = display.get("uniqueId")
+        size = display.get("currentMode", {}).get("size")
+        self._display_size = (round(size[0]), round(size[1])) if size and size[0] > 0 and size[1] > 0 else None
+        self._display_rotation = display_rotation(display)
+        if display_id == self._display_id and unique_id == self._display_unique_id:
+            return False
+        self._display_id = display_id
+        self._display_unique_id = unique_id
+        self._touch_service_id = None
+        return True
+
+    async def _resolve_display(self) -> None:
+        """Pick the display to stream: the pinned one, or the built-in display in use."""
+        pinned = None if self._follow_active_display else self._display_id
+        try:
+            async with DeviceInfoService(self._rsd) as info:
+                display = select_display(await info.get_display_info(), pinned)
+        except Exception:
+            logger.warning("failed to query the device's displays; streaming display %d", self._display_id)
+            logger.debug("get_display_info failed", exc_info=True)
+            return
+        self._apply_display(display)
+        logger.info("streaming display %d (%s)", self._display_id, display.get("name", "?"))
+
+    async def _display_monitor_loop(self) -> None:
+        """Follow the streamed display's orientation and, unless pinned, the built-in display in
+        use: on a fold/unfold, switch the stream to the other panel."""
         while True:
             try:
-                await self._reconnect_signal.wait()
+                async with DeviceInfoService(self._rsd) as info:
+                    async for update in info.display_info_updates():
+                        display = select_display(update, None if self._follow_active_display else self._display_id)
+                        previous = self._display_id
+                        previous_rotation = self._display_rotation
+                        if not self._apply_display(display):
+                            if self._display_rotation != previous_rotation:
+                                logger.info("display %d rotated to %d°", self._display_id, self._display_rotation)
+                                self._broadcast_rotation()
+                            continue
+                        logger.info(
+                            "active display changed %d -> %d (%s); switching stream",
+                            previous,
+                            self._display_id,
+                            display.get("name", "?"),
+                        )
+                        self._reconfigure_pending = True
+                        try:
+                            await self._ensure_fresh_stream(force=True)
+                        except Exception:
+                            logger.warning("stream switch to display %d failed", self._display_id, exc_info=True)
             except asyncio.CancelledError:
-                return
-            logger.warning("device %s disconnected; waiting for tunneld to surface it again", udid)
-            # Tear down anything pinned to the dead tunnel. Errors are
-            # expected here (the same disconnect that triggered us will
-            # make stop_media_stream raise) so suppress and move on.
-            with contextlib.suppress(Exception):
-                async with self._stream_lock:
-                    await self._stop_active_stream()
-            with contextlib.suppress(Exception):
-                await self._stop_audio_stream()
-            # Drop HID handles so the next /touch reopens against the
-            # fresh RSD; the worker task itself stays alive.
-            with contextlib.suppress(Exception):
-                await self._stop_hid()
-            # Force subscribers to wait for a fresh keyframe once the
-            # stream comes back -- their decoder state spans the gap
-            # and the post-rebind IDR is the only safe resync point.
-            for state in self._subscribers.values():
-                state.mark_needs_key(asyncio.get_running_loop().time())
-            # Poll tunneld until the device returns. ``get_tunneld_device_by_udid``
-            # returns None when it's not listed; any exception (tunneld
-            # itself down, transient HTTP error) is treated the same way.
-            new_rsd: Optional[RemoteServiceDiscoveryService] = None
-            while new_rsd is None:
-                try:
-                    new_rsd = await get_tunneld_device_by_udid(udid)
-                except Exception:
-                    logger.debug("tunneld poll failed", exc_info=True)
-                if new_rsd is not None:
-                    break
-                try:
-                    await asyncio.sleep(self._reconnect_poll_interval)
-                except asyncio.CancelledError:
-                    return
-            old_rsd = self._rsd
-            self._rsd = new_rsd
-            # Bound to the old RSD; the next /clipboard/events poll starts a fresh one.
-            await self._stop_clipboard_monitor()
-            with contextlib.suppress(Exception):
-                await old_rsd.close()
-            # Clear cached codec string so /codec re-derives it from the
-            # new SPS, and reset stall-restart bookkeeping so the
-            # watchdog doesn't refuse to recover.
-            self._codec_string = None
-            self._vps_nal = self._sps_nal = self._pps_nal = None
-            self._init_sequence = None
-            self._saw_first_key = False
-            self._stream_ready.clear()
-            self._consecutive_restarts = 0
-            self._last_restart_t = 0.0
-            self._last_good_au_t = asyncio.get_running_loop().time()
-            self._reconnect_signal.clear()
-            logger.info("device %s back online via tunneld; resuming stream", udid)
-            try:
-                await asyncio.wait_for(self._ensure_fresh_stream(force=True), timeout=15.0)
-            except Exception as exc:
-                if _is_tunnel_dead_error(exc):
-                    # Tunnel died again between rebind and stream start
-                    # -- loop back and wait for another reappearance
-                    # instead of giving up. Don't `signal.set()` here
-                    # because we're already past wait(); just continue.
-                    logger.warning("device flapped during resume; re-entering wait")
-                    self._reconnect_signal.set()
-                else:
-                    logger.exception("post-reconnect stream start failed")
+                raise
+            except Exception:
+                logger.debug("display monitor failed; retrying", exc_info=True)
+            await asyncio.sleep(2.0)
 
     async def _keep_awake_loop(self) -> None:
         """Hold a PreventUserIdleSystemSleep IOPMAssertion on the device
@@ -3029,6 +2948,13 @@ class ScreenStreamServer:
 
     async def serve(self) -> None:
         """Run the HTTP server until cancelled / Ctrl-C."""
+        # Checked up front: the eager start below swallows every other failure, which on an older
+        # device would serve a viewer that stays black
+        require_video_stream_support(self._rsd)
+        # Likewise: without the display service (no DeveloperDiskImage mounted, or one too old)
+        # there is nothing to retry into
+        await require_service(self._rsd, DisplayService.SERVICE_NAME)
+        await self._resolve_display()
         # Preflight the device-side stream before binding the HTTP server. If
         # the camera or microphone is in use there is nothing to serve, so fail
         # fast with a clean, actionable error (a non-zero exit, no traceback)
@@ -3054,8 +2980,8 @@ class ScreenStreamServer:
         watchdog = asyncio.create_task(self._stall_watchdog())
         decoder_refresh = asyncio.create_task(self._decoder_refresh_loop())
         self._rctl_task = asyncio.create_task(self._rctl_feedback_loop())
-        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
         self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
+        self._display_monitor_task = asyncio.create_task(self._display_monitor_loop())
         # Eagerly start the HID worker so queued /touch requests are
         # processed even before the device-stream is fully up. The video/audio
         # streams were already brought up by the preflight above.
@@ -3085,9 +3011,14 @@ class ScreenStreamServer:
             try:
                 await asyncio.wait_for(coro, timeout=timeout)
             except asyncio.TimeoutError:
-                logger.warning("shutdown: %s timed out after %.1fs", label, timeout)
+                # (After a disconnect both are expected: there is no device left to tell.)
+                level = logging.DEBUG if self._device_disconnected.is_set() else logging.WARNING
+                logger.log(level, "shutdown: %s timed out after %.1fs", label, timeout)
             except Exception:
-                logger.exception("shutdown: %s raised", label)
+                if self._device_disconnected.is_set():
+                    logger.debug("shutdown: %s raised", label, exc_info=True)
+                else:
+                    logger.exception("shutdown: %s raised", label)
 
         # Run the server until stop_event fires. Spawn serve_forever() as a
         # background task so we can cancel it cheaply from the signal path
@@ -3098,7 +3029,13 @@ class ScreenStreamServer:
         try:
             scheme = "https" if self._https else "http"
             logger.info(f"Open {scheme}://{self._bind}:{self._http_port}/ in Safari/Chrome. Ctrl-C to stop.")
-            await stop_event.wait()
+            stop_task = asyncio.create_task(stop_event.wait())
+            disconnect_task = asyncio.create_task(self._device_disconnected.wait())
+            try:
+                await asyncio.wait({stop_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stop_task.cancel()
+                disconnect_task.cancel()
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
@@ -3114,12 +3051,12 @@ class ScreenStreamServer:
             decoder_refresh.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await decoder_refresh
-            self._reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._reconnect_task
             self._keep_awake_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._keep_awake_task
+            self._display_monitor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._display_monitor_task
             # Close the HTTP listener first so no new connections come in
             # while we tear the device-side streams down.
             logger.debug("shutdown: closing HTTP server")
@@ -3168,9 +3105,10 @@ class ScreenStreamServer:
             # daemon to stop: it runs stopRemoteObservation, releases the audit
             # assertion, and clears the screen-sharing indicator, so the device
             # is no longer "observed remotely" and its camera/microphone are
-            # freed.
-            logger.debug("shutdown: releasing device media session")
-            await _bounded(DisplayService.stop_all_streams(self._rsd), "stop_all_streams", timeout=6.0)
+            # freed. (Nothing to release on a device that is gone.)
+            if not self._device_disconnected.is_set():
+                logger.debug("shutdown: releasing device media session")
+                await _bounded(DisplayService.stop_all_streams(self._rsd), "stop_all_streams", timeout=6.0)
             # Close the accessibility audit rather than leaving its DTX reader
             # task to be cancelled, which logs a 'Channel reader loop cancelled'
             # ERROR-with-traceback. Closing sets _closed=True on the channel
@@ -3192,3 +3130,7 @@ class ScreenStreamServer:
                 with contextlib.suppress(Exception):
                     await asyncio.wait(stragglers, timeout=2.0)
             logger.info("shutdown complete")
+        if self._device_disconnected.is_set() and not stop_event.is_set():
+            # With the CLI's --reconnect this waits for the device and runs the command again.
+            # (Not after a Ctrl-C during the shutdown above: that asks to stop for good.)
+            raise ConnectionTerminatedError("The device disconnected.")
