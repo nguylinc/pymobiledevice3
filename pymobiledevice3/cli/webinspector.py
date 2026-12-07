@@ -484,7 +484,50 @@ async def cdp(
     served from a local Chrome instead. Pass --chrome <path> if Chrome is not on PATH or in a
     default install location.
     """
-    app.state.inspector = WebinspectorService(lockdown=service_provider)
+    await _serve_cdp(WebinspectorService(lockdown=service_provider), host, port, chrome, pause_new_targets, trace)
+
+
+@cli.command("simulator-cdp")
+@async_command
+async def simulator_cdp(
+    udid: Annotated[str, typer.Argument(help="The simulator's UDID; by default, the one booted.")] = "booted",
+    host: str = "127.0.0.1",
+    port: int = 9222,
+    chrome: Optional[str] = None,
+    pause_new_targets: Annotated[
+        bool, typer.Option("--pause-new-targets", help="As cdp's: stop every new JSContext on its first statement.")
+    ] = False,
+    trace: Annotated[
+        Optional[Path], typer.Option("--trace", help="Record every protocol message to this JSON-lines file.")
+    ] = None,
+    socket: Annotated[
+        Optional[str],
+        typer.Option("--socket", help="The Web Inspector socket itself, instead of asking `xcrun simctl` for it."),
+    ] = None,
+) -> None:
+    """
+    Start `cdp`'s server for a simulator booted on this Mac (iOS, iPadOS or visionOS).
+
+    \b
+    The simulator's webinspectord listens on a Unix socket here (`xcrun simctl getenv <udid>
+    RWI_LISTEN_SOCKET`), with no device, lockdown or pairing in between. Its pages are then
+    listed and inspected just as a device's are: http://127.0.0.1:9222/
+    """
+    from pymobiledevice3.services.simulator_webinspector import SimulatorWebinspectorService, find_simulator_socket
+
+    path = socket or find_simulator_socket(udid)
+    await _serve_cdp(SimulatorWebinspectorService(path), host, port, chrome, pause_new_targets, trace)
+
+
+async def _serve_cdp(
+    inspector: WebinspectorService,
+    host: str,
+    port: int,
+    chrome: Optional[str],
+    pause_new_targets: bool,
+    trace: Optional[Path],
+) -> None:
+    app.state.inspector = inspector
     # A device disconnect stops the bridge with a device-disconnected error, which
     # pymobiledevice3's own --reconnect (a top-level option) then retries by re-running the command.
     device_disconnected = asyncio.Event()
