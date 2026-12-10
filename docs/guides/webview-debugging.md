@@ -264,10 +264,33 @@ What works: navigation and its waits (`goto`, `reload`, `waitForNavigation`,
 `pressSequentially`, `type`, `press`, `keyboard.insertText`), clicking and hovering,
 screenshots, network observation (`page.on('request')`, `page.on('response')`), and
 child frames - including cross-origin ones nested several levels deep, through
-`page.frames()`, `frameLocator()` and `frame.evaluate()`.
+`page.frames()`, `frameLocator()` and `frame.evaluate()`. Also: history (`goBack`,
+`goForward`, and a page's own `history.back()`), single-page-app routing
+(`waitForURL` after a `pushState`), init scripts and exposed functions
+(`addInitScript`, `exposeFunction`), cookies, file uploads (`setInputFiles`,
+`uploadFile`), pointer, wheel and touch input (`hover`, `dblclick`, `mouse.wheel`,
+`tap`), a user-agent override, and opening and closing tabs (`newPage`, `close`).
 
 Attaching to a page that is *already open* works too: you do not have to be connected
 before it loads.
+
+What WebKit's inspector protocol leaves no way to do:
+
+- **JavaScript dialogs.** `alert()`, `confirm()` and `prompt()` show on the device and
+  block the page until someone taps them; no `dialog` event reaches the client.
+- **Trusted input.** Input is dispatched as DOM events in the page, under a user
+  gesture. A page that checks `event.isTrusted` sees `false`, and native drag-and-drop
+  does not start.
+- **`goto()` to a `data:` URL.** Safari blocks it; the call fails at once. Use
+  `setContent()`.
+- **Viewport, geolocation, timezone and permission emulation.** The device's screen is
+  the viewport; `setViewportSize()` is acknowledged and changes nothing.
+- **Closing a tab the client did not open.** Safari only lets a script close a tab a
+  script opened; `close()` on any other tab fails.
+- **Downloads, PDF output, workers and accessibility snapshots.**
+
+A failed navigation rejects as in Chrome, with `net::ERR_FAILED` or `net::ERR_ABORTED`
+rather than Chrome's specific error code.
 
 ### Request interception and HTTP Basic auth
 
@@ -395,6 +418,16 @@ and script sources, so treat it as sensitive.
   `newCDPSession`); those share the one underlying session.
 - The page listing is polled as a fallback, so a tab the device did not announce on
   its own is still discovered (and auto-attached) within a couple of seconds.
+- Only what is on screen answers. iOS suspends an app in the background, and its pages
+  and JSContexts stay listed but silent: bring the app to the front before attaching. A
+  suspended one does not hold up the others - with Safari sitting behind your app, a
+  browser-level client still gets the app's page within a few seconds.
+- A `WKWebView` document the app loaded with `loadHTMLString:baseURL:` is not part of
+  the page's history, so nothing (not `goBack()`, not the page's own `history.back()`)
+  returns to it after a navigation.
+- Messages of tens of megabytes pass in both directions (a 40 MB expression, a 32 MB
+  result). The bridge needs several times a message's size while it passes through, and
+  the memory comes back to the system some time after.
 - The manual pause button (`Debugger.pause`) cannot interrupt JavaScript that is already
   busy in a tight loop: WebKit handles inspector messages on the page's own JavaScript
   thread, so the pause lands when the script next yields. Armed while the page is idle it
