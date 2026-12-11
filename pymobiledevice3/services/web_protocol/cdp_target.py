@@ -22,6 +22,7 @@ from pymobiledevice3.services.web_protocol.cdp_profiling import (
     snapshot_chunks,
     thin_screenshots,
 )
+from pymobiledevice3.services.web_protocol.cdp_repl import rewrite_console_input
 from pymobiledevice3.services.web_protocol.cdp_screencast import ScreenCast
 from pymobiledevice3.services.web_protocol.session_protocol import SessionProtocol
 from pymobiledevice3.services.webinspector import WirTypes, make_target_id
@@ -664,6 +665,11 @@ KEY_UP_JS = """(function (k) {
 
 
 class CdpTarget:
+    # Whether console input (Chrome's `replMode`) is rewritten (see cdp_repl). One switch for the
+    # whole bridge - `cdp --no-console-rewrite` and the landing page's toggle - so it also reaches
+    # the consoles that are already open.
+    console_rewrite = True
+
     def __init__(self, protocol: SessionProtocol, target_id: str):
         """
         :param pymobiledevice3.services.web_protocol.session_protocol.SessionProtocol protocol: Session protocol.
@@ -3519,10 +3525,31 @@ class CdpTarget:
                 },
             })
             return
+        if self.console_rewrite and params.get("replMode") and isinstance(params.get("expression"), str):
+            await self._rewrite_repl_evaluation(params)
         if params.get("awaitPromise"):
             await self._runtime_evaluate_awaited(message)
             return
         await self._send_message_to_target(message)
+
+    async def _parses(self, source: str) -> bool:
+        response = await self.send_message_with_result("Runtime.parse", {"source": source})
+        return response.get("result", {}).get("result") == "none"
+
+    async def _rewrite_repl_evaluation(self, params: dict[str, Any]) -> None:
+        """Give console input (Chrome's `replMode`) what V8's REPL mode adds; see cdp_repl."""
+
+        async def evaluate(source: str) -> tuple[Optional[str], Any]:
+            request: dict[str, Any] = {"expression": source, "returnByValue": True}
+            if "contextId" in params:
+                request["contextId"] = params["contextId"]
+            reply = (await self.send_message_with_result("Runtime.evaluate", request)).get("result", {})
+            result = reply.get("result", {})
+            return (result.get("description", "") if reply.get("wasThrown") else None), result.get("value")
+
+        params["expression"], awaited = await rewrite_console_input(params["expression"], self._parses, evaluate)
+        if awaited:
+            params["awaitPromise"] = True
 
     async def _runtime_evaluate_awaited(self, message: dict[str, Any]) -> None:
         """Runtime.evaluate with Chrome's `awaitPromise`, which WebKit's evaluate does not have.

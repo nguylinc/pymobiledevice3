@@ -741,7 +741,10 @@ def test_landing_page_marks_held_targets_paused() -> None:
         # The link itself stays as it was: the context's label, nothing else, is its text; its
         # process is named by the header it is listed under.
         assert '<span class="name">Example</span>' in html
-        assert '<a href="/devtools/js_app.html?ws=127.0.0.1:9222/devtools/page/PID:42:1">JSContext #1</a>' in html
+        assert (
+            '<a href="/devtools/js_app.html?ws=127.0.0.1:9222/devtools/page/PID:42:1" target="_blank" rel="noopener">JSContext #1</a>'
+            in html
+        )
     finally:
         HELD_TARGETS.clear()
 
@@ -792,6 +795,39 @@ async def test_the_flag_sets_the_toggles_initial_state(monkeypatch: pytest.Monke
         assert 'id="pause-new-targets" checked' in (await client.get("/")).text
         configurations = connection.arguments("_rpc_forwardAutomaticInspectionConfiguration:")
         assert [c["WIRAutomaticInspectionEnabledKey"] for c in configurations] == [True]
+
+
+async def test_the_console_rewrite_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`cdp --no-console-rewrite` and the landing page's switch: console input is then evaluated
+    exactly as typed, in the consoles already open as well (the switch is the bridge's)."""
+    monkeypatch.setattr(CdpTarget, "console_rewrite", True)  # restored when the test ends
+    monkeypatch.setattr(app.state, "console_rewrite", False, raising=False)
+    async with bridge_client(monkeypatch) as (client, _):
+        assert (await client.get("/console-rewrite")).json() == {"enabled": False}
+        assert 'id="console-rewrite">' in (await client.get("/")).text
+        assert (await client.get("/api/targets")).json()["console_rewrite"] is False
+
+        # A console that was open before the switch was thrown.
+        target = _offline_page_target(FakeWebinspectord())
+        rewritten: list[str] = []
+
+        async def rewrite(params: dict[str, Any]) -> None:
+            rewritten.append(params["expression"])
+
+        async def forward(message: dict[str, Any]) -> None:
+            pass
+
+        monkeypatch.setattr(target, "_rewrite_repl_evaluation", rewrite)
+        monkeypatch.setattr(target, "_send_message_to_target", forward)
+        typed = {"id": 1, "method": "Runtime.evaluate", "params": {"expression": "let a = 1", "replMode": True}}
+        await target._runtime_evaluate(typed)
+        assert rewritten == []
+
+        assert (await client.post("/console-rewrite", json={"enabled": True})).json() == {"enabled": True}
+        assert 'id="console-rewrite" checked' in (await client.get("/")).text
+        assert (await client.get("/api/targets")).json()["console_rewrite"] is True
+        await target._runtime_evaluate(typed)
+        assert rewritten == ["let a = 1"]
 
 
 async def test_a_jscontext_is_listed_with_a_url(monkeypatch: pytest.MonkeyPatch) -> None:

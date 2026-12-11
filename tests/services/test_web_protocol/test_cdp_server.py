@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional, cast
 from urllib.parse import urlsplit
 
@@ -28,8 +29,11 @@ from pymobiledevice3.exceptions import WebInspectorNotEnabledError
 from pymobiledevice3.lockdown import LockdownClient
 from pymobiledevice3.services.web_protocol.cdp_browser import PAGE_LOCKS, PAGE_TAKEOVERS
 from pymobiledevice3.services.web_protocol.cdp_server import (
+    CONSOLE_REWRITE_HINT,
     DEVTOOLS_FRONTEND_HOST,
     DEVTOOLS_FRONTEND_REV,
+    OFFLINE_MESSAGE,
+    PAUSE_NEW_TARGETS_HINT,
     _fetch,
     _frontend_base,
     app,
@@ -800,6 +804,53 @@ async def testp_cdp_server_awaits_a_thenable_for_a_client(lockdown: LockdownClie
         finally:
             with suppress(Exception):
                 await evaluate("window.Promise = window.__pmd3NativePromise; Promise.name")
+            await client.close()
+
+
+async def testp_cdp_server_console_input_awaits_and_declares_again(lockdown: LockdownClient) -> None:
+    """
+    What Chrome's console sends carries `replMode`, where V8 lets `await` stand at the top level
+    and a `let`, `const` or `class` be declared again. JavaScriptCore has no such mode.
+    """
+    async with cdp_server_with_safari_page(lockdown) as (port, targets):
+        client = CdpWebsocketClient(port, targets[0]["id"])
+        await asyncio.wait_for(client.connect(), TIMEOUT)
+        message_ids = itertools.count(1)
+
+        async def console(expression: str) -> dict[str, Any]:
+            response = await client.command(
+                next(message_ids), "Runtime.evaluate", {"expression": expression, "replMode": True}
+            )
+            return response["result"]
+
+        try:
+            name = f"pmd3Repl{int(time.time())}"
+            assert (await console("await Promise.resolve(41 + 1);"))["result"].get("value") == 42
+            for value in (1, 2):
+                declared = await console(f"let {name} = {value}")
+                assert not declared.get("wasThrown"), f"a let must be declarable again: {declared}"
+            assert (await console(name))["result"].get("value") == 2
+            slow = f"const {name}r = await new Promise(resolve => setTimeout(() => resolve({{n: 7}}), 200)); {name}r.n"
+            assert (await console(slow))["result"].get("value") == 7, "the last statement is the result"
+            assert (await console(f"{name}r.n"))["result"].get("value") == 7, "the declaration must outlive the await"
+            for answer in ("one", "two"):
+                made = await console(f"class {name}K {{ m() {{ return '{answer}' }} }}\nnew {name}K().m()")
+                assert made["result"].get("value") == answer, made
+            rejected = await console("await Promise.reject(new Error('boom'))")
+            assert rejected.get("wasThrown") is True and "boom" in rejected["result"].get("description", ""), rejected
+            # A `let` is not a property of the window, where it would overwrite the page's own.
+            shadowed = await console("let length = 'mine', event = 5; typeof window.length + typeof window.event")
+            assert shadowed["result"].get("value") == "numberundefined", shadowed
+            assert (await console("length"))["result"].get("value") == "mine"
+            refused = await console("let top = 1")
+            assert "shadows a global property" in refused["result"].get("description", ""), refused
+            continued = await console(f"const {name}c = Promise.resolve(3)\n  .then(v => v + 1)\nawait {name}c")
+            assert continued["result"].get("value") == 4, continued
+            promise = await console("Promise.resolve(1)")
+            assert promise["result"].get("className") == "Promise", "only a top-level await is awaited"
+            broken = await console("foo(")
+            assert broken["result"].get("className") == "SyntaxError", broken
+        finally:
             await client.close()
 
 
@@ -2515,10 +2566,16 @@ def test_landing_page_links_each_kind_to_its_own_frontend() -> None:
 
     html = targets_html(inspector, "127.0.0.1:9222")
 
-    assert '<a href="/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/PID:1:1">Example</a>' in html
+    assert (
+        '<a href="/devtools/inspector.html?ws=127.0.0.1:9222/devtools/page/PID:1:1" target="_blank" rel="noopener">Example</a>'
+        in html
+    )
     # Every JSContext of a process is titled "JSContext"; the context number tells them apart, and
     # the process is named by the header the context is listed under.
-    assert '<a href="/devtools/js_app.html?ws=127.0.0.1:9222/devtools/page/PID:2:1">JSContext #1</a>' in html
+    assert (
+        '<a href="/devtools/js_app.html?ws=127.0.0.1:9222/devtools/page/PID:2:1" target="_blank" rel="noopener">JSContext #1</a>'
+        in html
+    )
 
 
 def test_landing_page_groups_targets_by_process() -> None:
@@ -2550,7 +2607,7 @@ def test_landing_page_groups_targets_by_process() -> None:
 
     html = targets_html(inspector, "127.0.0.1:9222")
 
-    sections = html.split('<details class="app" open>')[1:]
+    sections = html.split('<details class="app" ')[1:]
     assert len(sections) == 2
     assert (
         '<summary class="app-header"><img class="icon" src="/icon/PID:1" alt=""><span class="name">MobileSafari</span>'
@@ -2633,7 +2690,7 @@ def test_landing_page_names_the_host_of_a_proxy_and_flags_automation() -> None:
 
     html = targets_html(inspector, "127.0.0.1:9222")
 
-    safari, webcontent = html.split('<details class="app" open>')[1:]
+    safari, webcontent = html.split('<details class="app" ')[1:]
     assert "<small>com.example.app &middot; pid 1</small>" in safari
     assert 'class="badge auto"' in safari and ">automation</span>" in safari
     assert "<small>com.example.app &middot; pid 2 &middot; in Safari</small>" in webcontent
@@ -2676,6 +2733,42 @@ async def test_landing_page_has_a_filter_and_targets_carry_what_it_matches() -> 
         "host": "",
         "automation": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_landing_page_swaps_in_the_list_the_bridge_renders() -> None:
+    """The list has one renderer: the page comes with it, and what the page polls for is the same
+    markup, which it swaps in instead of building the list a second time in script. Each process
+    group names its process, so the page can keep it folded across swaps."""
+    app = _listed_app(
+        {"PID:1": {"1": _WEB_PAGE}},
+        **{
+            "PID:1": Application(
+                "PID:1", "com.apple.mobilesafari", 1, "Safari", AutomationAvailability.UNKNOWN, 0, False, True
+            ),
+        },
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        html = (await client.get("/")).text
+        listing = (await client.get("/api/targets")).json()
+
+    assert listing["html"] == targets_html(app.state.inspector, "t")
+    assert f'<div id="targets">{listing["html"]}</div>' in html
+    assert '<details class="app" data-app="PID:1" open>' in listing["html"]
+    assert "container.innerHTML = html" in html
+    assert "createElement('li')" not in html
+
+
+@pytest.mark.asyncio
+async def test_landing_page_says_when_the_bridge_stops_answering() -> None:
+    """A list that is no longer refreshed looks like a current one, so the page carries a notice it
+    shows while its polls fail and hides again on the first one answered."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_landing_page_app()), base_url="http://t") as client:
+        html = (await client.get("/")).text
+
+    assert f'<p class="offline" id="offline" hidden>{OFFLINE_MESSAGE}</p>' in html
+    assert "setOffline(true)" in html
+    assert "setOffline(false)" in html
 
 
 @pytest.mark.asyncio
@@ -2955,6 +3048,69 @@ async def test_evaluate_await_promise_settles_the_result_through_call_function_o
             await target._dispatch_target_message({"id": 2, "result": reply})
             assert target.output_queue.get_nowait() == {"id": 2, "result": reply}
             assert len(sent) == calls + 1
+
+
+async def test_console_input_awaits_at_the_top_level_and_declares_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chrome's console evaluates in V8's REPL mode: `await` works at the top level and a `let`,
+    `const` or `class` can be declared again. JavaScriptCore refuses both, so console input
+    (`replMode`) is rewritten - and only into something the device parsed."""
+    handled = "(promise => (promise.catch(() => {}), promise))"
+    unparsable: set[str] = set()
+    declared: list[str] = []
+
+    async def parses(source: str) -> bool:
+        # A stand-in parser: `await` needs an async function, and `(0 x)` is never an expression.
+        return source not in unparsable and "(0 " not in source and ("await" not in source or "async" in source)
+
+    async def declares(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if params["expression"].startswith("[["):
+            return {"result": {"result": {"type": "object", "value": [0]}}}
+        declared.append(params["expression"])
+        return {"result": {"result": {"type": "undefined"}}}
+
+    async def forwarded(expression: str, **params: Any) -> dict[str, Any]:
+        with offline_cdp_target(monkeypatch) as (target, sent):
+            target._flat = True  # the flat path sends the raw message (no Target envelope)
+            monkeypatch.setattr(target, "_parses", parses)
+            monkeypatch.setattr(target, "send_message_with_result", declares)
+            await target._runtime_evaluate({
+                "id": 1,
+                "method": "Runtime.evaluate",
+                "params": {"expression": expression, "replMode": True, **params},
+            })
+            return sent[-1]["params"]
+
+    assert (await forwarded("let a = 1"))["expression"] == "void ( a = 1)"
+    assert declared == ["let a;"], "the name is declared on its own, which may fail the next time"
+    assert (await forwarded("let a = 1", replMode=False))["expression"] == "let a = 1"
+    unparsable.add("void ( a = 1)")
+    assert (await forwarded("let a = 1"))["expression"] == "let a = 1", "a rewrite that does not parse is not run"
+
+    # The value of the last statement is what the console shows; a declaration has none.
+    assert (await forwarded("await f();"))["expression"] == f"{handled}((async () => {{\nreturn (\nawait f()\n)}})())"
+    assert (await forwarded("const r = await f(); r.x"))["expression"] == (
+        f"{handled}((async () => {{void ( r = await f());\nreturn (\n r.x\n)}})())"
+    )
+    assert (await forwarded("const r = await f()"))["expression"] == (
+        f"{handled}((async () => {{void ( r = await f())\n}})())"
+    )
+    # A line that reads on from the one before it is not a statement of its own.
+    unparsable.clear()
+
+    async def reads_on(source: str) -> bool:
+        return "(0 " in source or await parses_before(source)
+
+    parses_before, parses = parses, reads_on
+    assert (await forwarded("x = await f()\n+ 2"))["expression"] == (
+        f"{handled}((async () => {{\nreturn (\nx = await f()\n+ 2\n)}})())"
+    )
+    parses = parses_before
+    # The promise is awaited for the client, which did not ask for that.
+    assert "awaitPromise" not in await forwarded("await f()"), "WebKit's evaluate does not await; the bridge does"
+    # Not console input the rewriting is for: a syntax error, and a program with no await.
+    assert (await forwarded("foo("))["expression"] == "foo("
+    unparsable.add("return 5")
+    assert (await forwarded("return 5"))["expression"] == "return 5"
 
 
 async def test_runtime_enable_enables_the_page_domain_first(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4473,6 +4629,7 @@ def _landing_page_app() -> Any:
     class _Inspector:
         def __init__(self) -> None:
             self.connection_id = "BRIDGE-CONNECTION"
+            self.lockdown: Any = SimpleNamespace(all_values={})
             self.application_pages: dict[str, dict[str, Page]] = {}
             self.connected_application: dict[str, Application] = {}
             self.indicated: list[tuple[str, int, bool]] = []
@@ -4509,6 +4666,35 @@ async def test_landing_page_names_its_version_and_explains_chrome_inspect() -> N
     assert "<code>chrome://inspect/#devices</code>" in html
     # The bridge's own address, for Chrome's discovery list when it is not the default one.
     assert "add <code>t</code> under <b>Configure...</b>" in html
+
+
+@pytest.mark.asyncio
+async def test_landing_page_explains_its_switches_in_tooltips() -> None:
+    """What a switch does is its tooltip, not a paragraph pushing the target list down the page."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_landing_page_app()), base_url="http://t") as client:
+        html = (await client.get("/")).text
+
+    assert f'<label class="toggle" title="{escape(PAUSE_NEW_TARGETS_HINT)}">' in html
+    assert f'<label class="toggle" title="{escape(CONSOLE_REWRITE_HINT)}">' in html
+    assert 'class="hint"' not in html
+
+
+@pytest.mark.asyncio
+async def test_landing_page_names_the_device_it_serves() -> None:
+    """With a bridge per device, the header says which one this is - name, model and OS version, the
+    name escaped as it is the user's own text. A provider that reported nothing leaves "the device"."""
+    app = _landing_page_app()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        anonymous = (await client.get("/")).text
+        app.state.inspector.lockdown.all_values = {
+            "DeviceName": "Dana's <iPhone>",
+            "ProductType": "iPhone17,3",
+            "ProductVersion": "27.3",
+        }
+        named = (await client.get("/")).text
+
+    assert "inspectable pages and JSContexts on the device</small>" in anonymous
+    assert "JSContexts on Dana&#x27;s &lt;iPhone&gt; (iPhone17,3, 27.3)</small>" in named
 
 
 @pytest.mark.asyncio
