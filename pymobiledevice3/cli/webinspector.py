@@ -512,7 +512,9 @@ async def cdp(
     served from a local Chrome instead. Pass --chrome <path> if Chrome is not on PATH or in a
     default install location.
     """
-    await _serve_cdp(WebinspectorService(lockdown=service_provider), host, port, chrome, pause_new_targets, trace)
+    await _serve_cdp(
+        WebinspectorService(lockdown=service_provider), host, port, chrome, pause_new_targets, no_console_rewrite, trace
+    )
 
 
 @cli.command("simulator-cdp")
@@ -524,6 +526,9 @@ async def simulator_cdp(
     chrome: Optional[str] = None,
     pause_new_targets: Annotated[
         bool, typer.Option("--pause-new-targets", help="As cdp's: stop every new JSContext on its first statement.")
+    ] = False,
+    no_console_rewrite: Annotated[
+        bool, typer.Option("--no-console-rewrite", help="As cdp's: evaluate console input exactly as typed.")
     ] = False,
     trace: Annotated[
         Optional[Path], typer.Option("--trace", help="Record every protocol message to this JSON-lines file.")
@@ -544,7 +549,9 @@ async def simulator_cdp(
     from pymobiledevice3.services.simulator_webinspector import SimulatorWebinspectorService, find_simulator_socket
 
     path = socket or find_simulator_socket(udid)
-    await _serve_cdp(SimulatorWebinspectorService(path), host, port, chrome, pause_new_targets, trace)
+    await _serve_cdp(
+        SimulatorWebinspectorService(path), host, port, chrome, pause_new_targets, no_console_rewrite, trace
+    )
 
 
 async def _serve_cdp(
@@ -553,6 +560,7 @@ async def _serve_cdp(
     port: int,
     chrome: Optional[str],
     pause_new_targets: bool,
+    no_console_rewrite: bool,
     trace: Optional[Path],
 ) -> None:
     app.state.inspector = inspector
