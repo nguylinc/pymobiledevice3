@@ -16,6 +16,13 @@ prompt the first time you connect. See [Installation](../installation.md) for pl
     Connection helpers and service methods are coroutines. Run them inside an event loop,
     e.g. with `asyncio.run(main())`.
 
+!!! warning "Windows: use the selector event loop"
+    Windows defaults to the proactor loop, which breaks bonjour discovery (mDNS over UDP finds
+    nothing) and socket handoffs in some services. The CLI switches loops itself, but your script
+    must do it: `asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)` on Python 3.12+, or
+    `asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())` before
+    `asyncio.run(main())` on older versions.
+
 ## 1. Connect to a device
 
 Every service is created on top of a **service provider**, the object that knows how to reach the
@@ -229,6 +236,25 @@ from pymobiledevice3.services.dvt.instruments.process_control import ProcessCont
 async with DvtProvider(rsd) as dvt, ProcessControl(dvt) as process_control:
     pid = await process_control.launch("com.apple.mobilesafari")
     print("launched pid", pid)
+```
+
+### Drive the UI with WebDriverAgent
+
+Run several UI steps in one WebDriverAgent session from a single script, instead of paying for a
+new session with each `pymobiledevice3 developer wda` call. Install a WebDriverAgent runner on
+the device and start it first, e.g. with
+`pymobiledevice3 developer dvt xcuitest com.facebook.WebDriverAgentRunner.xctrunner`:
+
+```python
+import asyncio
+
+from pymobiledevice3.services.wda import WdaServiceClient
+
+wda = WdaServiceClient(service_provider=lockdown)
+await wda.start_session(bundle_id="com.apple.Preferences")  # later calls reuse this session
+await wda.click(await wda.find_element(using="accessibility id", value="General"))
+await asyncio.sleep(0.5)
+await wda.press_button("home")
 ```
 
 ## 4. Finding the right service
