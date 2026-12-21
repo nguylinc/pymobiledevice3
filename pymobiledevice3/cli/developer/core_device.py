@@ -1246,6 +1246,7 @@ class KeyName(str, Enum):
     RIGHT = "right"
     UP = "up"
     DOWN = "down"
+    SHIFT = "shift"
 
     def usage(self) -> int:
         return _NAMED_KEYS[self]
@@ -1260,6 +1261,8 @@ _NAMED_KEYS: dict[KeyName, int] = {
     KeyName.RIGHT: KEY_RIGHT,
     KeyName.UP: KEY_UP,
     KeyName.DOWN: KEY_DOWN,
+    # Shift alone types nothing: a key press that only resets the idle timer (iphone-tab's keep-awake).
+    KeyName.SHIFT: KEY_LEFT_SHIFT,
 }
 
 
