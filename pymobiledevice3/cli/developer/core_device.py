@@ -1152,7 +1152,6 @@ async def core_device_universal_hid_service_session(
         drag  X1 Y1 X2 Y2 [STEPS [DURATION]]   # continuous contact with motion
         swipe X1 Y1 X2 Y2 [STEPS [DURATION]]   # pure pointer motion (no contact)
         move  X Y                              # one gesture-surface sample
-        button NAME                            # press a hardware button (home, lock, volume-up, ...)
         sleep SECONDS
 
     Example::
@@ -1162,10 +1161,8 @@ async def core_device_universal_hid_service_session(
     """
     gsid = _parse_int_auto(gesture_service_id)
     lines = (script.read_text() if script else sys.stdin.read()).splitlines()
-    async with touch_session(service_provider) as service, AsyncExitStack() as stack:
+    async with touch_session(service_provider) as service:
         tsid = await _touch_service_id(service, touch_service_id)
-        # Buttons go through IndigoHIDService, opened on the same tunnel the first time a line needs one.
-        buttons: Optional[IndigoHIDService] = None
         for lineno, raw in enumerate(lines, 1):
             line = raw.split("#", 1)[0].strip()
             if not line:
@@ -1187,11 +1184,6 @@ async def core_device_universal_hid_service_session(
                     await _do_drag(service, int(args[0]), int(args[1]), int(args[2]), int(args[3]), s, d, tsid=tsid)
                 elif op == "sleep" and len(args) == 1:
                     await asyncio.sleep(float(args[0]))
-                elif op == "button" and len(args) == 1:
-                    if buttons is None:
-                        buttons = await stack.enter_async_context(IndigoHIDService(service_provider))
-                    usage_page, usage_code, hold = ButtonName(args[0]).usage()
-                    await _send_button_press(buttons, usage_page, usage_code, ButtonState.PRESS, hold)
                 else:
                     raise ValueError(f"unrecognised command or wrong arg count: {line!r}")
             except Exception as e:
