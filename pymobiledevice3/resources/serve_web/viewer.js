@@ -580,6 +580,65 @@ function takeScreenshot() {
 }
 document.getElementById('screenshot').addEventListener('click', takeScreenshot);
 
+// ----- Temperature: someone watching remotely cannot feel the device heat
+// up, and mirroring is what heats it. Polled while the tab is visible; a
+// failed poll hides the reading instead of leaving a stale one up.
+const temperatureEl = document.getElementById('temperature');
+async function refreshTemperature() {
+    if (document.visibilityState !== 'visible') return;
+    let t = null;
+    try {
+        const r = await fetch('/temperature', {cache: 'no-store'});
+        if (r.ok) t = await r.json();
+    } catch (_) {}
+    const known = !!t && t.celsius != null;
+    if (known) {
+        const text = t.celsius.toFixed(1) + ' °C';
+        temperatureEl.dataset.level = t.level;
+        temperatureEl.lastElementChild.textContent = text;
+        temperatureEl.title = `Battery temperature: ${t.level}`;
+        temperatureEl.setAttribute('aria-label', `Battery temperature ${text}, ${t.level}`);
+    }
+    temperatureEl.classList.toggle('hidden', !known);
+}
+refreshTemperature();
+setInterval(refreshTemperature, 15000);
+
+// ----- Record: the device records its own screen into an MP4 (no frames
+// lost to the network) and hands the file over when stopped. The state
+// lives on the server, so a reloaded viewer finds its recording again.
+const recordBtn = document.getElementById('record');
+let recording = false;
+function setRecording(on) {
+    recording = on;
+    recordBtn.textContent = on ? '● Stop recording' : 'Record';
+    recordBtn.classList.toggle('active', on);
+}
+async function refreshRecording() {
+    try {
+        const r = await fetch('/record', {cache: 'no-store'});
+        if (r.ok) setRecording(!!(await r.json()).recording);
+    } catch (e) { log('record get err: ' + (e.message || e)); }
+}
+recordBtn.addEventListener('click', async () => {
+    recordBtn.disabled = true;
+    try {
+        const r = await fetch(recording ? '/record/stop' : '/record/start', {method: 'POST', cache: 'no-store'});
+        if (!r.ok) {
+            log(await r.text() || 'record HTTP ' + r.status);
+        } else if (recording) {
+            const name = `recording-${tsStamp()}.mp4`;
+            downloadBlob(await r.blob(), name);
+            log('saved ' + name);
+        } else {
+            log('recording the screen...');
+        }
+    } catch (e) { log('record err: ' + (e.message || e)); }
+    await refreshRecording();
+    recordBtn.disabled = false;
+});
+refreshRecording();
+
 // ----- Reload window: full page reload. Useful when something is stuck
 // and Force Restart (which only restarts the device-side stream) isn't
 // enough.
@@ -1039,6 +1098,66 @@ function setDeviceOnline(online) {
 // client-side detect-then-POST-/pli loop (which is always a collapse-cycle
 // behind). The viewer's job is just to hide the shrink until that IDR lands,
 // which detectContentCrop above does. No client-side keyframe requests here.
+
+// ----- Conditions panel: make the device behave as if it were on a slow
+// network, hot or GPU-limited (Xcode's "Device Conditions"). The device
+// runs one at a time and is the source of truth: every answer from
+// /conditions re-renders the select, the note and the top-bar badge.
+const conditionSel = document.getElementById('condition-select');
+const conditionNote = document.getElementById('condition-note');
+const conditionChip = document.getElementById('condition-indicator');
+const CONDITION_HINT = 'Make the device behave as if it were on a slow network, running hot or short on GPU power. '
+    + 'It lasts until you choose None or the server stops.';
+function renderConditions(c) {
+    let label = null, note = CONDITION_HINT;
+    conditionSel.replaceChildren(new Option('None', ''));
+    for (const group of c.groups) {
+        const og = document.createElement('optgroup');
+        og.label = group.name;
+        for (const p of group.profiles) {
+            const on = p.identifier === c.active;
+            // The closed select shows only the chosen entry, where a bare
+            // "Fair" or "Medium" would not say of what.
+            if (on) { label = `${group.name}: ${p.name}`; note = p.description; }
+            og.appendChild(new Option(on ? label : p.name, p.identifier));
+        }
+        conditionSel.appendChild(og);
+    }
+    conditionSel.value = c.active || '';
+    conditionNote.textContent = note;
+    conditionChip.lastElementChild.textContent = label ? 'Simulating ' + label : '';
+    conditionChip.classList.toggle('hidden', !label);
+}
+// With no argument: read the device's state. With a profile identifier (or
+// null for None): switch to it first.
+async function loadConditions(profile) {
+    conditionSel.disabled = true;
+    let ok = false;
+    try {
+        const r = await fetch('/conditions', profile === undefined ? {cache: 'no-store'} : {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({profile}),
+        });
+        if (!r.ok) throw new Error(await r.text() || 'HTTP ' + r.status);
+        renderConditions(await r.json());
+        ok = true;
+    } catch (e) { log('conditions: ' + (e.message || e)); }
+    conditionSel.disabled = conditionSel.options.length <= 1;
+    return ok;
+}
+conditionSel.addEventListener('change', async () => {
+    conditionNote.textContent = 'Applying… the device takes a few seconds to switch.';
+    if (await loadConditions(conditionSel.value || null)) log('condition: ' + conditionSel.selectedOptions[0].textContent);
+    else await loadConditions();  // show what the device is really doing
+});
+loadConditions().then((ok) => {
+    if (!ok) conditionNote.textContent = 'The device did not list its conditions. The reason is in the log.';
+});
+// Another viewer, or a dropped connection, may have changed it meanwhile.
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') loadConditions();
+});
 
 // ----- Accessibility panel: GET /accessibility lists current settings,
 // POST /accessibility/set with {key, value} updates one, POST

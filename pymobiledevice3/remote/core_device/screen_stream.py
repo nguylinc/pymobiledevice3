@@ -72,8 +72,12 @@ from pymobiledevice3.remote.core_device.rtp import (
     rtcp_sdes,
     rtp_payload,
 )
+from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
 from pymobiledevice3.remote.remote_service import require_service
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+from pymobiledevice3.services.diagnostics import DiagnosticsService
+from pymobiledevice3.services.dvt.instruments.condition_inducer import ConditionInducer
+from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.power_assertion import PowerAssertionService
 
 # Named iOS hardware buttons → (usage_page, usage_code, hold_seconds).
@@ -627,6 +631,18 @@ _REACHABILITY_PROBE_INTERVAL_SECS = 15.0
 _REACHABILITY_PROBE_TIMEOUT_SECS = 5.0
 
 
+# Battery temperatures, in degrees Celsius, from which the viewer's thermometer changes colour.
+# shortcut: the battery sensor is the only temperature the device reports and it reads cooler than
+# the case feels, so these are a judgment (35 is Apple's upper ambient limit, 45 the usual ceiling
+# for charging lithium-ion); replace them if the device ever reports its thermal state.
+_TEMPERATURE_LEVELS = ((45.0, "critical"), (40.0, "hot"), (35.0, "warm"))
+
+
+def temperature_level(celsius: float) -> str:
+    """``"normal"``, ``"warm"``, ``"hot"`` or ``"critical"`` for a battery temperature."""
+    return next((level for floor, level in _TEMPERATURE_LEVELS if celsius >= floor), "normal")
+
+
 def _respond(
     writer: asyncio.StreamWriter,
     status: bytes,
@@ -869,6 +885,19 @@ class ScreenStreamServer:
         self._clipboard_changed = asyncio.Event()
         self._clipboard_pollers = 0
         self._clipboard_idle_handle: Optional[asyncio.TimerHandle] = None
+
+        # The viewer's Conditions panel. A simulated condition belongs to the connection
+        # that set it: only that one can stop it, and the device drops it a few seconds
+        # after that connection closes. So one connection, opened by the first condition
+        # set, is kept until shutdown.
+        self._condition_connection: Optional[contextlib.AsyncExitStack] = None
+        self._condition_inducer: Optional[ConditionInducer] = None
+        self._condition_lock = asyncio.Lock()
+
+        # The viewer's Record button. The device records into a file of its own and
+        # keeps one recording at a time; the lock keeps two viewers from racing it.
+        self._recording_id: Optional[uuid.UUID] = None
+        self._record_lock = asyncio.Lock()
 
         # Background task that holds an IOPMAssertion on the device so
         # iOS auto-lock doesn't kick in mid-session. Without this the
@@ -1987,6 +2016,108 @@ class ScreenStreamServer:
                     _CLIPBOARD_IDLE_SECONDS, self._clipboard_idle_check
                 )
 
+    # ----- simulated conditions -----------------------------------------------
+    async def _conditions(self) -> dict[str, Any]:
+        """The conditions the device can simulate and the active one, as the device reports them."""
+        async with self._condition_lock:
+            if self._condition_inducer is not None:
+                # Behind a stop still in progress on that connection, so the answer is the outcome.
+                groups = await self._condition_call(self._condition_inducer.list())
+            else:
+                async with DvtProvider(self._rsd) as dvt, ConditionInducer(dvt) as inducer:
+                    groups = await inducer.list()
+        return {
+            "active": next((group["activeProfile"] for group in groups if group["isActive"]), None),
+            "groups": [
+                {
+                    "name": group["name"],
+                    "profiles": [
+                        {key: profile[key] for key in ("identifier", "name", "description")}
+                        for profile in group["profiles"]
+                    ],
+                }
+                for group in groups
+            ],
+        }
+
+    async def _condition_set(self, profile: Optional[str]) -> None:
+        """Simulate the condition ``profile`` in place of the one this server set; ``None`` only stops that one."""
+        async with self._condition_lock:
+            if self._condition_inducer is None:
+                if profile is None:
+                    return
+                async with contextlib.AsyncExitStack() as connection:
+                    dvt = await connection.enter_async_context(DvtProvider(self._rsd))
+                    self._condition_inducer = await connection.enter_async_context(ConditionInducer(dvt))
+                    self._condition_connection = connection.pop_all()
+            inducer = self._condition_inducer
+            # The device refuses a condition while another is active, so the old one goes first. It
+            # takes the device seconds to stop one; what follows on this connection waits for that.
+            await self._condition_call(inducer.clear())
+            if profile is not None:
+                await self._condition_call(inducer.set(profile))
+
+    async def _condition_call(self, call: Awaitable[Any]) -> Any:
+        """Await a request on the kept connection; a failure drops it, so the next request reconnects."""
+        try:
+            return await call
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._stop_condition()
+            raise
+
+    async def _stop_condition(self) -> None:
+        """Stop the condition this server set and close the connection it has to be held on."""
+        connection, inducer = self._condition_connection, self._condition_inducer
+        self._condition_connection = self._condition_inducer = None
+        if connection is not None and inducer is not None:
+            async with connection:
+                await inducer.clear()
+
+    # ----- temperature --------------------------------------------------------
+    async def _temperature(self) -> dict[str, Any]:
+        """The battery temperature and its level: a remote viewer cannot feel the device heat up."""
+        async with DiagnosticsService(self._rsd) as diagnostics:
+            info = await diagnostics.get_battery_info()
+        celsius = None if info is None else info.temperature
+        return {"celsius": celsius, "level": None if celsius is None else temperature_level(celsius)}
+
+    # ----- screen recording ---------------------------------------------------
+    async def _record_start(self) -> None:
+        """Start a device-side recording, unless one is already running."""
+        async with self._record_lock:
+            if self._recording_id is None:
+                async with ScreenCaptureService(self._rsd) as service:
+                    self._recording_id = await service.start_screen_recording()
+
+    async def _record_stop(self, writer: asyncio.StreamWriter) -> None:
+        """Finish the recording and send its MP4 as the response, as the device hands it over."""
+        async with self._record_lock:
+            if self._recording_id is None:
+                _respond(writer, b"409 Conflict", b"no recording is running", b"text/plain")
+                return
+            async with ScreenCaptureService(self._rsd) as service:
+                recording = await service.stop_screen_recording(self._recording_id)
+                self._recording_id = None
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\n"
+                    b"Content-Length: " + str(recording.file_size).encode() + b"\r\nConnection: close\r\n\r\n"
+                )
+                try:
+                    async for chunk in recording.generator:
+                        writer.write(chunk)
+                        await writer.drain()
+                except Exception:
+                    # The headers are out, so the short body is what tells the viewer it failed.
+                    logger.exception("sending the recording failed")
+
+    async def _record_cancel(self) -> None:
+        """Discard a recording left running: the device would keep it for two hours."""
+        if self._recording_id is not None:
+            async with ScreenCaptureService(self._rsd) as service:
+                await service.cancel_screen_recording(self._recording_id)
+            self._recording_id = None
+
     # ----- HTTP request handler ---------------------------------------------
     async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
@@ -2250,6 +2381,63 @@ class ScreenStreamServer:
             except Exception as exc:
                 logger.exception("style endpoint failed")
                 err = f"style endpoint error: {exc}".encode()
+                _respond(writer, b"500 Internal", err, b"text/plain")
+            await writer.drain()
+            writer.close()
+            return
+        if path == "/conditions":
+            # GET lists what the device can simulate and what is active; POST with
+            # {"profile": "<identifier>"|null} switches, and answers like GET.
+            try:
+                if method == "POST":
+                    body = await self._read_body(reader, headers)
+                    try:
+                        profile = json.loads(body)["profile"]
+                        if profile is not None and not isinstance(profile, str):
+                            raise TypeError(profile)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        _respond(writer, b"400 Bad Request")
+                        await writer.drain()
+                        writer.close()
+                        logger.debug("conditions POST: bad body %r (%s)", body, exc)
+                        return
+                    await self._condition_set(profile)
+                resp_body = json.dumps(await self._conditions()).encode()
+                _respond(writer, b"200 OK", resp_body, b"application/json", no_store=True)
+            except Exception as exc:
+                logger.exception("conditions endpoint failed")
+                err = f"conditions error: {exc}".encode()
+                _respond(writer, b"500 Internal", err, b"text/plain")
+            await writer.drain()
+            writer.close()
+            return
+        if path == "/temperature":
+            try:
+                resp_body = json.dumps(await self._temperature()).encode()
+                _respond(writer, b"200 OK", resp_body, b"application/json", no_store=True)
+            except Exception as exc:
+                # Not logged as an error: the viewer polls this, and hides its reading on a failure.
+                logger.debug("temperature endpoint failed", exc_info=True)
+                err = f"temperature error: {exc}".encode()
+                _respond(writer, b"500 Internal", err, b"text/plain")
+            await writer.drain()
+            writer.close()
+            return
+        if path in ("/record", "/record/start", "/record/stop"):
+            # GET /record reports whether a recording is running, so a reloaded viewer
+            # picks it up again. POST /record/start begins one; POST /record/stop ends
+            # it and answers with the MP4 file.
+            try:
+                if path == "/record/stop" and method == "POST":
+                    await self._record_stop(writer)
+                else:
+                    if path == "/record/start" and method == "POST":
+                        await self._record_start()
+                    resp_body = json.dumps({"recording": self._recording_id is not None}).encode()
+                    _respond(writer, b"200 OK", resp_body, b"application/json", no_store=True)
+            except Exception as exc:
+                logger.exception("record endpoint failed")
+                err = f"record error: {exc}".encode()
                 _respond(writer, b"500 Internal", err, b"text/plain")
             await writer.drain()
             writer.close()
@@ -3108,6 +3296,10 @@ class ScreenStreamServer:
             # is no longer "observed remotely" and its camera/microphone are
             # freed. (Nothing to release on a device that is gone.)
             if not self._device_disconnected.is_set():
+                logger.debug("shutdown: stopping simulated condition")
+                await _bounded(self._stop_condition(), "_stop_condition")
+                logger.debug("shutdown: cancelling screen recording")
+                await _bounded(self._record_cancel(), "_record_cancel")
                 logger.debug("shutdown: releasing device media session")
                 await _bounded(DisplayService.stop_all_streams(self._rsd), "stop_all_streams", timeout=6.0)
             # Close the accessibility audit rather than leaving its DTX reader
