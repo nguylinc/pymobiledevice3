@@ -5,11 +5,13 @@ import json
 import logging
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import typer
+from apple_symbols import DeviceSupportSymbols, SymbolImage
 from pykdebugparser.trace_codes import (
     MACH_TRAP_GROUPS,
     SYSCALL_GROUPS,
@@ -487,7 +489,7 @@ def test_callstacks_live_names_frames_by_the_stackshot(
     monkeypatch.setattr(core_profile_session, "DvtProvider", FakeContext)
     monkeypatch.setattr(core_profile_session, "CoreProfileSessionTap", FakeCoreProfileSessionTap)
     monkeypatch.setattr(core_profile_session, "PyKdebugParser", FakeParser)
-    monkeypatch.setattr(core_profile_session, "_load_live_callstack_symbols", lambda *_: None)
+    monkeypatch.setattr(core_profile_session, "load_live_symbols", lambda *_: None)
     monkeypatch.setattr(core_profile_session, "user_requested_colored_output", lambda: False)
 
     core_profile_session.callstacks_live_profile_session(
@@ -504,11 +506,13 @@ def test_callstacks_live_names_frames_by_the_stackshot(
 
 @pytest.mark.parametrize("host_has_shared_cache", [True, False])
 def test_live_callstack_symbols_ask_the_server_only_without_host_symbols(
-    monkeypatch: pytest.MonkeyPatch, host_has_shared_cache: bool
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path, host_has_shared_cache: bool
 ) -> None:
     provider = cast(LockdownServiceProvider, SimpleNamespace(product_type="iPhone15,2", product_build_version="20A362"))
-    host = SimpleNamespace(has_shared_cache_images=host_has_shared_cache, images=[])
+    # only the images of the shared cache have an address
+    host = DeviceSupportSymbols(tmp_path, [SymbolImage("/a", "uuid", 0x1000 if host_has_shared_cache else 0, 0x1000)])
     server = SimpleNamespace(images=[])
+    caplog.set_level(logging.INFO)
     asked: list[tuple[object, ...]] = []
 
     def userland_symbols(*args: object) -> object:
@@ -519,14 +523,20 @@ def test_live_callstack_symbols_ask_the_server_only_without_host_symbols(
     monkeypatch.setattr(core_profile_session.symbol_server_client, "connect", lambda url: url)
     monkeypatch.setattr(core_profile_session.symbol_server_client, "userland_symbols", userland_symbols)
 
-    assert core_profile_session._load_live_callstack_symbols(provider, None, None) is host
-    loaded = core_profile_session._load_live_callstack_symbols(provider, None, "http://server")
+    assert core_profile_session.load_live_symbols(provider, None, None) is host
+    assert caplog.messages == [f"Symbolicating with the symbols at {tmp_path}"]
+    caplog.clear()
+    loaded = core_profile_session.load_live_symbols(provider, None, "http://server")
     if host_has_shared_cache:
         assert loaded is host
         assert not asked
+        assert caplog.messages == [f"Symbolicating with the symbols at {tmp_path}"]
     else:
-        assert cast(Any, loaded).sources == [server, host]
+        assert cast(Any, loaded).sources == [host, server]
         assert asked == [("http://server", "iPhone15,2", "20A362")]
+        assert caplog.messages == [
+            f"Symbolicating with the symbols at {tmp_path}, then the symbol server http://server"
+        ]
 
 
 def test_fold_callstack() -> None:

@@ -52,6 +52,19 @@ pymobiledevice3 syslog live -m SpringBoard
 # Exclude syslog lines
 pymobiledevice3 syslog live -v unwanted_log
 
+# Also stream the activities (os_activity) the messages are logged in, and end every line with the id of
+# its activity, to follow one across processes:
+#   locationd{locationd}[81] <ACTIVITY_CREATE>: CL: Incoming message [activity 0x800000000005045b]
+pymobiledevice3 syslog live --activities
+
+# Name the function each line was logged from, after its image (a line which cannot be named gets the
+# offset in its image, as with --image-offset):
+#   wifid{CoreWiFi`-[CWFXPCRequestProxy __didFindMatching80211InterfaceForXPCRequest:]+0x230}[58] <DEBUG>: ...
+# Needs the symbols `developer fetch-symbols download` gets, or a symbolicator server (--symbol-server,
+# or the PYCRASHREPORT_SERVER environment variable). C++ names are demangled, unless
+# APPLE_SYMBOLS_DEMANGLE=0 is set
+pymobiledevice3 syslog live --symbolicate
+
 # Stream the operations a sandbox denies. The system calls, Mach traps and MIG routines the kernel
 # logs as numbers are named, from the version of the kernel a stackshot tells (needs Developer Mode):
 #   Autobox: dasd(87) deny(1) syscall-mig 133 (io_service_get_matching_services_bin)
@@ -77,9 +90,9 @@ pymobiledevice3 crash parse-latest --match '^panic-full' \
     --kernelcache kernelcache.release.iphone17 --kernel-signatures symbolicator/kernel
 
 # Or name the frames with a https://github.com/netanelc305/symbolicator-server which scanned the
-# IPSW of the device, with neither its device support nor its kernelcache on this host. Frames the
-# server does not name are left to the symbols of this host. `export PYCRASHREPORT_SERVER=URL`
-# gives the server once, to these commands and to `parse` of the crash shell
+# IPSW of the device, with neither its device support nor its kernelcache on this host. The symbols of
+# this host go first: the server is asked only for what they do not name. `export
+# PYCRASHREPORT_SERVER=URL` gives the server once, to these commands and to `parse` of the crash shell
 pymobiledevice3 crash parse-latest --match '^panic-full' --symbol-server http://localhost:3993
 
 # Also list every thread of some processes of the panic (by name or pid), or of all of them.
