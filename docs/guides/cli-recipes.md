@@ -270,7 +270,8 @@ remove a cryptex with `cryptex uninstall com.apple.MobileAsset.DDI`, or a `Perso
 
 Also like `mounter auto-mount`, it downloads the DDI it needs and caches it under
 `~/.pymobiledevice3` (`$XDG_DATA_HOME/pymobiledevice3` on new Linux installs), so no Xcode
-installation is required and it works on any host:
+installation is required and it works on any host. It picks the DDI of the device's platform: iOS
+(iPhone and iPad), tvOS (Apple TV and HomePod), watchOS or visionOS:
 
 ```shell
 pymobiledevice3 cryptex auto-install
